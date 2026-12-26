@@ -1,0 +1,88 @@
+# ---------------------------------------------------------------------------
+# Virtual envs / dependencies (never commit)
+# ---------------------------------------------------------------------------
+.venv/
+backend/.venv/
+*-venv/
+node_modules/
+frontend/node_modules/
+
+# ---------------------------------------------------------------------------
+# Build output / packaged executable
+# ---------------------------------------------------------------------------
+build/
+release/
+frontend/dist/
+*.spec.bak
+
+# ---------------------------------------------------------------------------
+# Python artifacts
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ---------------------------------------------------------------------------
+# Runtime data, databases, local state (may contain user data / secrets)
+# ---------------------------------------------------------------------------
+data/
+backend/data/
+**/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+secret_key
+
+# ---------------------------------------------------------------------------
+# Logs, pid files, local install markers
+# ---------------------------------------------------------------------------
+logs/
+**/logs/
+*.log
+*.log.*
+*.pid
+agents/sidecars/*.installed
+agents/sidecars/logs/
+
+# ---------------------------------------------------------------------------
+# Local upstream engine clones: separate repositories (forks live on GitHub,
+# installed independently by agents/sidecars/start_*.ps1)
+# ---------------------------------------------------------------------------
+agents/upstream/
+
+# ---------------------------------------------------------------------------
+# Secrets and credentials — NEVER commit real values.
+# Only the placeholder templates (.env.example, .env.production.example) are
+# tracked. Do not remove these rules.
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.production.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+credentials.json
+service-account*.json
+.secrets/
+secrets/
+
+# ---------------------------------------------------------------------------
+# Editors / OS
+# ---------------------------------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

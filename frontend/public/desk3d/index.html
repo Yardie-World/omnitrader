@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OmniTrader · Autonomous Desk 3D</title>
+  <meta name="description" content="OmniTrader Autonomous Desk — 3D paper-trading command desk reel (illustrative simulation)." />
+  <link rel="stylesheet" href="./assets/fonts.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Shown only when opened from inside the OmniTrader app (/desk3d/index.html?app=1) -->
+  <div id="appbar" aria-label="OmniTrader">
+    <a class="ab-back" href="/"><span aria-hidden="true">←</span> Back to OmniTrader</a>
+    <span class="ab-title">Autonomous Desk <b>3D</b></span>
+    <span class="ab-hint">move to tilt · space to pause · R to replay</span>
+    <span class="ab-note">illustrative paper simulation · not live trading · not investment advice</span>
+  </div>
+  <div id="stage-root">
+    <div id="art" aria-label="OmniTrader Autonomous Desk 3D graphic">
+      <canvas id="gl" width="1080" height="1350"></canvas>
+      <div id="ui"></div>
+      <div id="hint">move to tilt · space to pause · R to replay</div>
+    </div>
+  </div>
+  <script src="./bundle.js"></script>
+</body>
+</html>

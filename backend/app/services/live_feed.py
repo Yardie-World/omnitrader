@@ -1,0 +1,861 @@
+"""Real-time streaming ticks and strict market-session freshness helpers.
+
+The chart workspace used to rely only on REST polls of delayed free feeds
+(Yahoo Finance, free vendor tiers), which made candles lag 10-15 minutes behind
+live markets.  This module keeps a small, process-local store of genuine
+real-time ticks pushed over public exchange/vendor WebSockets:
+
+* crypto  -> Binance public combined ticker stream (keyless)
+* stocks/ETFs (US) -> Finnhub WebSocket (uses the configured key)
+* forex / spot metals -> Twelve Data WebSocket (uses the configured key)
+
+Futures (e.g. ``GC=F``) have no free real-time WebSocket; they intentionally
+stay on the configured provider chain and are labelled DELAYED when stale.
+No tick source is ever substituted for a different instrument.
+
+The module is also the single source of truth for session-aware freshness:
+weekends, US market hours/holidays and futures maintenance breaks are handled
+explicitly so a closed market is not mislabelled as a delayed feed, while a
+genuinely delayed feed (e.g. Yahoo GC=F) is never labelled live.
+
+Secrets (vendor tokens, WebSocket URLs) are never logged or returned by
+``status()``.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import re
+import time
+from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+from app.config import get_settings
+from app.services import key_pool
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+ET = ZoneInfo("America/New_York")
+
+# NYSE full-day holidays 2024-2027 (regular session closed all day).
+NYSE_HOLIDAYS = frozenset({
+    # 2024
+    date(2024, 1, 1), date(2024, 1, 15), date(2024, 2, 19), date(2024, 3, 29),
+    date(2024, 5, 27), date(2024, 6, 19), date(2024, 7, 4), date(2024, 9, 2),
+    date(2024, 11, 28), date(2024, 12, 25),
+    # 2025
+    date(2025, 1, 1), date(2025, 1, 20), date(2025, 2, 17), date(2025, 4, 18),
+    date(2025, 5, 26), date(2025, 6, 19), date(2025, 7, 4), date(2025, 9, 1),
+    date(2025, 11, 27), date(2025, 12, 25),
+    # 2026
+    date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3),
+    date(2026, 5, 25), date(2026, 6, 19), date(2026, 7, 3), date(2026, 9, 7),
+    date(2026, 11, 26), date(2026, 12, 25),
+    # 2027
+    date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15), date(2027, 3, 26),
+    date(2027, 5, 31), date(2027, 6, 18), date(2027, 7, 5), date(2027, 9, 6),
+    date(2027, 11, 25), date(2027, 12, 24),
+})
+
+US_INDEX_SYMBOLS = frozenset({
+    "^GSPC", "^IXIC", "^DJI", "^RUT", "^NDX", "^MID", "^DJT", "^SOX",
+    "^VIX", "^TNX",
+})
+
+_US_TICKER_RE = re.compile(r"^[A-Z]{1,5}(\.[AB])?$")
+_US_EQUITY_RE = re.compile(r"^[A-Z]{1,6}(\.[AB])?$")
+
+# --------------------------------------------------------------------------- #
+# Session helpers
+# --------------------------------------------------------------------------- #
+def _et_dt(ts: float) -> datetime:
+    return datetime.fromtimestamp(int(ts), tz=ET)
+
+
+def _et_seconds(dt: datetime) -> int:
+    return dt.hour * 3600 + dt.minute * 60 + dt.second
+
+
+def _et_at(d: date, hour: int, minute: int = 0) -> int:
+    return int(datetime(d.year, d.month, d.day, hour, minute, tzinfo=ET).timestamp())
+
+
+def is_us_holiday(d: date) -> bool:
+    return d in NYSE_HOLIDAYS
+
+
+def is_us_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in NYSE_HOLIDAYS
+
+
+def _previous_us_trading_day(d: date) -> date:
+    d = d - timedelta(days=1)
+    while not is_us_trading_day(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def us_regular_session(now_ts: Optional[int] = None) -> bool:
+    """True during the NYSE/Nasdaq regular session (09:30-16:00 ET)."""
+    ts = int(now_ts if now_ts is not None else time.time())
+    dt = _et_dt(ts)
+    secs = _et_seconds(dt)
+    return is_us_trading_day(dt.date()) and (9 * 3600 + 30 * 60) <= secs < 16 * 3600
+
+
+def fx_market_open(now_ts: Optional[int] = None) -> bool:
+    """FX/spot metals: closed Fri 17:00 ET through Sun 17:00 ET."""
+    ts = int(now_ts if now_ts is not None else time.time())
+    dt = _et_dt(ts)
+    wd = dt.weekday()
+    secs = _et_seconds(dt)
+    if wd == 4 and secs >= 17 * 3600:
+        return False
+    if wd == 5:
+        return False
+    if wd == 6 and secs < 17 * 3600:
+        return False
+    return True
+
+
+def futures_market_open(now_ts: Optional[int] = None) -> bool:
+    """CME-style futures: weekend Fri 17:00 ET-Sun 18:00 ET plus Mon-Thu
+    17:00-18:00 ET daily maintenance breaks."""
+    ts = int(now_ts if now_ts is not None else time.time())
+    dt = _et_dt(ts)
+    wd = dt.weekday()
+    secs = _et_seconds(dt)
+    if wd == 4 and secs >= 17 * 3600:
+        return False
+    if wd == 5:
+        return False
+    if wd == 6 and secs < 18 * 3600:
+        return False
+    if wd in (0, 1, 2, 3) and 17 * 3600 <= secs < 18 * 3600:
+        return False
+    return True
+
+
+def _is_us_equity(info: Dict[str, Any]) -> bool:
+    ac = str(info.get("asset_class") or "").strip().lower()
+    sym = str(info.get("symbol") or "").strip().upper()
+    if ac == "index":
+        return sym in US_INDEX_SYMBOLS
+    if ac in ("stock", "etf"):
+        # Plain US-listed symbols (and class A/B shares). International
+        # suffixes like .HK/.DE follow their local session instead of NYSE.
+        return bool(_US_EQUITY_RE.match(sym))
+    return False
+
+
+def _is_futures(info: Dict[str, Any]) -> bool:
+    ac = str(info.get("asset_class") or "").strip().lower()
+    sym = str(info.get("symbol") or "").strip().upper()
+    return ac == "commodity" or sym.endswith("=F")
+
+
+def freshness_tolerance(bar_seconds: int) -> int:
+    """Allowed age of the newest bar relative to its session reference.
+
+    One extra interval plus a small grace window: 1m -> 120s, 5m -> 600s,
+    1h -> 3900s, 1d -> 86700s.  A 1m bar 10 minutes old is always stale.
+    """
+    bar = max(0, int(bar_seconds or 0))
+    return bar + max(60, min(bar, 300))
+
+
+def freshness_reference(info: Dict[str, Any], now_ts: Optional[int] = None) -> int:
+    """Timestamp the newest bar is expected to be near, session-aware.
+
+    * crypto trades 24/7 -> now
+    * FX / spot metals -> now while open, else Friday 17:00 ET close
+    * futures -> now while open, else the last maintenance/weekend break start
+    * US stocks/ETFs and US indices -> now during the regular session, else
+      the most recent trading day's 16:00 ET close (NYSE holidays included)
+    * global indices / international listings -> now (their local session
+      hours are not modelled here, so never falsely label them delayed)
+    """
+    ts = int(now_ts if now_ts is not None else time.time())
+    ac = str(info.get("asset_class") or "").strip().lower()
+    sym = str(info.get("symbol") or "").strip().upper()
+
+    if ac == "crypto":
+        return ts
+
+    if ac == "forex":
+        dt = _et_dt(ts)
+        wd = dt.weekday()
+        secs = _et_seconds(dt)
+        if wd == 4 and secs >= 17 * 3600:
+            return _et_at(dt.date(), 17)
+        if wd == 5:
+            return _et_at(dt.date() - timedelta(days=1), 17)
+        if wd == 6 and secs < 17 * 3600:
+            return _et_at(dt.date() - timedelta(days=2), 17)
+        return ts
+
+    if _is_futures(info):
+        dt = _et_dt(ts)
+        wd = dt.weekday()
+        secs = _et_seconds(dt)
+        if wd == 4 and secs >= 17 * 3600:
+            return _et_at(dt.date(), 17)
+        if wd == 5:
+            return _et_at(dt.date() - timedelta(days=1), 17)
+        if wd == 6 and secs < 18 * 3600:
+            return _et_at(dt.date() - timedelta(days=2), 17)
+        if wd in (0, 1, 2, 3) and 17 * 3600 <= secs < 18 * 3600:
+            return _et_at(dt.date(), 17)
+        return ts
+
+    if _is_us_equity(info):
+        dt = _et_dt(ts)
+        d = dt.date()
+        secs = _et_seconds(dt)
+        if is_us_trading_day(d) and (9 * 3600 + 30 * 60) <= secs < 16 * 3600:
+            return ts
+        if is_us_trading_day(d) and secs >= 16 * 3600:
+            return _et_at(d, 16)
+        return _et_at(_previous_us_trading_day(d), 16)
+
+    return ts
+
+
+def market_is_closed(info: Dict[str, Any], now_ts: Optional[int] = None) -> bool:
+    ts = int(now_ts if now_ts is not None else time.time())
+    return freshness_reference(info, ts) != ts
+
+
+def history_is_current(
+    latest_ts: int, end: Any, bar_seconds: int, *, reference_ts: Optional[int] = None
+) -> bool:
+    """Whether ``latest_ts`` is current relative to a session-aware reference."""
+    if reference_ts is None:
+        return True
+    return int(latest_ts) >= int(reference_ts) - freshness_tolerance(bar_seconds)
+
+
+def us_session_anchor(ts: int) -> int:
+    """09:30 ET on the ET calendar day containing ``ts`` (for resampling)."""
+    dt = _et_dt(ts)
+    return _et_at(dt.date(), 9, 30)
+
+
+def tick_market_open(info: Dict[str, Any], now_ts: Optional[int] = None) -> bool:
+    ts = int(now_ts if now_ts is not None else time.time())
+    ac = str(info.get("asset_class") or "").strip().lower()
+    if ac == "crypto":
+        return True
+    if ac in ("stock", "etf"):
+        return us_regular_session(ts)
+    if ac == "forex":
+        return fx_market_open(ts)
+    if ac == "index":
+        # Global indices trade in different sessions; tick freshness (<=120s)
+        # is the gate here, so a closed market's stale quote is never overlaid.
+        return True
+    if _is_futures(info):
+        return futures_market_open(ts)
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# In-memory tick store
+# --------------------------------------------------------------------------- #
+_ticks: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_TICKS_MAX = 512
+_TICK_MAX_AGE = 300.0
+_TICK_FUTURE_SKEW = 5.0
+
+
+def _to_epoch_seconds(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            v = float(text)
+        except ValueError:
+            # ISO-8601 timestamps (e.g. CNBC "-0500" offsets, gold-api "Z").
+            try:
+                dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            v = dt.timestamp()
+    else:
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return None
+    if not math.isfinite(v) or v <= 0:
+        return None
+    if v > 10_000_000_000:  # milliseconds
+        v /= 1000.0
+    return int(v)
+
+
+def _clean_symbol(symbol: Any) -> str:
+    return str(symbol or "").strip().upper().replace("-", "/")
+
+
+def _lookup_keys(symbol: Any) -> List[str]:
+    s = _clean_symbol(symbol)
+    if not s:
+        return []
+    keys = [s]
+    if "/" in s:
+        compact = s.replace("/", "")
+        if compact != s:
+            keys.append(compact)
+    else:
+        for suffix in ("USDT", "USDC", "USD"):
+            if s.endswith(suffix) and len(s) > len(suffix):
+                keys.append(f"{s[:-len(suffix)]}/{suffix}")
+                break
+    return keys
+
+
+def _store_tick(
+    symbol: str,
+    price: Any,
+    ts: Any,
+    source: str,
+    **extra: Any,
+) -> Optional[Dict[str, Any]]:
+    sym = _clean_symbol(symbol)
+    if not sym:
+        return None
+    try:
+        px = float(price)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(px) or px <= 0:
+        return None
+    stamp = _to_epoch_seconds(ts)
+    if stamp is None:
+        return None
+    now = time.time()
+    if stamp > now + _TICK_FUTURE_SKEW or now - stamp > _TICK_MAX_AGE:
+        return None
+    # The same instrument can be addressed as a pair (BTC/USDT) or compact
+    # (BTCUSDT). Collapse aliases to one entry so an older print can never
+    # shadow a newer one through a different spelling.
+    aliases = _lookup_keys(sym)
+    if any(
+        int((_ticks.get(key) or {}).get("ts") or 0) > stamp
+        for key in aliases
+    ):
+        return None
+    for key in aliases:
+        _ticks.pop(key, None)
+    tick: Dict[str, Any] = {
+        "symbol": sym,
+        "price": px,
+        "ts": int(stamp),
+        "source": str(source or "live"),
+        "received_at": now,
+    }
+    for key in ("open", "high", "low"):
+        value = extra.get(key)
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num) and num > 0:
+            tick[key] = num
+    for key in ("volume",):
+        value = extra.get(key)
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num) and num >= 0:
+            tick[key] = num
+    for key in ("change_pct",):
+        value = extra.get(key)
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num):
+            tick[key] = num
+    _ticks[sym] = tick
+    _ticks.move_to_end(sym)
+    while len(_ticks) > _TICKS_MAX:
+        _ticks.popitem(last=False)
+    return dict(tick)
+
+
+store_tick = _store_tick
+
+
+def get_tick(symbol: str) -> Optional[Dict[str, Any]]:
+    for key in _lookup_keys(symbol):
+        tick = _ticks.get(key)
+        if tick is not None:
+            return dict(tick)
+    return None
+
+
+def clear_ticks() -> None:
+    _ticks.clear()
+
+
+def tick_is_fresh(
+    tick: Optional[Dict[str, Any]],
+    info: Dict[str, Any],
+    bar_seconds: int = 60,
+    now_ts: Optional[int] = None,
+) -> bool:
+    if not isinstance(tick, dict):
+        return False
+    try:
+        price = float(tick.get("price") or 0.0)
+        stamp = int(tick.get("ts") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(price) or price <= 0 or stamp <= 0:
+        return False
+    now = int(now_ts if now_ts is not None else time.time())
+    if stamp > now + _TICK_FUTURE_SKEW:
+        return False
+    max_age = max(15, min(120, int(bar_seconds or 0)))
+    if now - stamp > max_age:
+        return False
+    return tick_market_open(info, now)
+
+
+def is_tick_usable(
+    tick: Optional[Dict[str, Any]],
+    info: Dict[str, Any],
+    bar_seconds: int = 60,
+    now_ts: Optional[int] = None,
+) -> bool:
+    return tick_is_fresh(tick, info, bar_seconds, now_ts)
+
+
+# --------------------------------------------------------------------------- #
+# WebSocket interest tracking (LRU bounded per feed)
+# --------------------------------------------------------------------------- #
+_FEED_CAPS = {"crypto": 60, "stocks": 50, "forex": 12}
+_INTERESTS: Dict[str, "OrderedDict[str, bool]"] = {
+    "crypto": OrderedDict(),
+    "stocks": OrderedDict(),
+    "forex": OrderedDict(),
+}
+_FEED_TASKS: List[asyncio.Task] = []
+_RUNNING = False
+_FEED_STATE: Dict[str, Dict[str, Any]] = {
+    name: {
+        "connected": False,
+        "last_tick_at": None,
+        "last_error": None,
+        "reconnects": 0,
+    }
+    for name in ("crypto", "stocks", "forex")
+}
+
+
+def _crypto_canonical(symbol: str) -> str:
+    s = _clean_symbol(symbol)
+    if "/" in s:
+        return s
+    for suffix in ("USDT", "USDC", "USD"):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            return f"{s[:-len(suffix)]}/{suffix}"
+    return s
+
+
+def _fx_canonical(symbol: str) -> str:
+    return str(symbol or "").strip().upper().replace("/", "")
+
+
+def _fx_wire(canonical: str) -> str:
+    s = str(canonical or "").strip().upper()
+    if "/" in s:
+        return s
+    if len(s) == 6:
+        return f"{s[:3]}/{s[3:]}"
+    return s
+
+
+def _interest_lru(feed: str, key: str) -> bool:
+    if not key:
+        return False
+    store = _INTERESTS[feed]
+    if key in store:
+        store.move_to_end(key)
+        return False
+    store[key] = True
+    cap = _FEED_CAPS[feed]
+    while len(store) > cap:
+        store.popitem(last=False)
+    return True
+
+
+def note_interest(info_or_symbol: Any) -> Optional[str]:
+    """Record that a chart/quote/screener is showing this instrument.
+
+    Moves the symbol to the MRU end of its feed's bounded subscription set and
+    returns the feed bucket (or ``None`` when the instrument has no streaming
+    source, e.g. futures ``GC=F``).
+    """
+    if isinstance(info_or_symbol, dict):
+        info = info_or_symbol
+    else:
+        sym = str(info_or_symbol or "").strip().upper()
+        try:
+            from app.services import chart_data
+
+            info = chart_data.describe(sym)
+        except Exception:
+            ac = "crypto" if "/" in sym else "commodity" if sym.endswith("=F") else "index" if sym.startswith("^") else "stock"
+            info = {"symbol": sym, "asset_class": ac}
+    ac = str(info.get("asset_class") or "").strip().lower()
+    sym = str(info.get("symbol") or "").strip().upper()
+    if ac == "crypto":
+        _interest_lru("crypto", _crypto_canonical(sym))
+        return "crypto"
+    if ac in ("stock", "etf"):
+        if _US_TICKER_RE.match(sym):
+            _interest_lru("stocks", sym)
+            return "stocks"
+        return None
+    if ac == "forex":
+        _interest_lru("forex", _fx_canonical(sym))
+        return "forex"
+    # Commodity futures and indices have no free real-time stream here.
+    return None
+
+
+def _desired(feed: str) -> Tuple[str, ...]:
+    return tuple(sorted(_INTERESTS[feed].keys()))
+
+
+# --------------------------------------------------------------------------- #
+# Pure message handlers (easy to unit-test without network)
+# --------------------------------------------------------------------------- #
+def _load_json(message: Any) -> Any:
+    if isinstance(message, (bytes, bytearray)):
+        message = message.decode("utf-8", "replace")
+    if isinstance(message, str):
+        try:
+            return json.loads(message)
+        except (TypeError, ValueError):
+            return None
+    return message
+
+
+def _crypto_pair_to_symbol(pair: Any) -> Optional[str]:
+    raw = re.sub(r"[^A-Z0-9]", "", str(pair or "").upper())
+    if not raw:
+        return None
+    for suffix in ("USDT", "USDC", "USD"):
+        if raw.endswith(suffix) and len(raw) > len(suffix):
+            return f"{raw[:-len(suffix)]}/{suffix}"
+    return raw
+
+
+def _handle_binance_message(message: Any) -> Optional[Dict[str, Any]]:
+    payload = _load_json(message)
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    stream = str(payload.get("stream") or "")
+    pair = data.get("s")
+    if not pair and stream:
+        pair = stream.split("@")[0]
+    symbol = _crypto_pair_to_symbol(pair)
+    if not symbol:
+        return None
+    price = data.get("c")
+    stamp_raw = data.get("E") or data.get("T")
+    stamp = _to_epoch_seconds(stamp_raw)
+    return _store_tick(
+        symbol,
+        price,
+        stamp,
+        "binance",
+        open=data.get("o"),
+        high=data.get("h"),
+        low=data.get("l"),
+        volume=data.get("v"),
+        change_pct=data.get("P"),
+    )
+
+
+def _handle_finnhub_message(message: Any) -> List[Dict[str, Any]]:
+    payload = _load_json(message)
+    if not isinstance(payload, dict) or payload.get("type") != "trade":
+        return []
+    out: List[Dict[str, Any]] = []
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return out
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("s") or "").strip().upper()
+        if not sym:
+            continue
+        tick = _store_tick(sym, item.get("p"), item.get("t"), "finnhub")
+        if tick is not None:
+            out.append(tick)
+    return out
+
+
+def _handle_twelvedata_message(message: Any) -> Optional[Dict[str, Any]]:
+    payload = _load_json(message)
+    if not isinstance(payload, dict) or payload.get("event") != "price":
+        return None
+    sym = _fx_canonical(str(payload.get("symbol") or ""))
+    if not sym:
+        return None
+    stamp = payload.get("timestamp")
+    if stamp is None:
+        stamp = payload.get("ts")
+    return _store_tick(sym, payload.get("price"), stamp, "twelvedata")
+
+
+# --------------------------------------------------------------------------- #
+# WebSocket feed loops
+# --------------------------------------------------------------------------- #
+async def _open_ws(url: str, **kwargs: Any) -> Any:
+    """Open a WebSocket client (indirection point for tests)."""
+    import websockets
+
+    return await websockets.connect(
+        url,
+        ping_interval=20,
+        ping_timeout=20,
+        close_timeout=2,
+        max_size=2 ** 20,
+        **kwargs,
+    )
+
+
+def _binance_url(desired: Tuple[str, ...]) -> str:
+    streams = []
+    for symbol in desired:
+        pair = str(symbol).replace("/", "").lower()
+        if pair:
+            streams.append(f"{pair}@ticker")
+    return "wss://stream.binance.com:9443/stream?streams=" + "/".join(streams)
+
+
+def _static_ws_key(base: str) -> str:
+    keys = key_pool.keys_for(base)
+    return keys[0] if keys else str(getattr(settings, base, "") or "")
+
+
+def _finnhub_url(token: Optional[str] = None) -> str:
+    key = token if token is not None else _static_ws_key("FINNHUB_API_KEY")
+    return f"wss://ws.finnhub.io?token={key}"
+
+
+def _twelvedata_url(token: Optional[str] = None) -> str:
+    key = token if token is not None else _static_ws_key("TWELVEDATA_API_KEY")
+    return f"wss://ws.twelvedata.com/v1/quotes/price?apikey={key}"
+
+
+def _ws_failure_status(exc: BaseException) -> Optional[int]:
+    """Extract an HTTP handshake status from a WebSocket connect failure."""
+    for value in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+        getattr(getattr(exc, "response", None), "status", None),
+    ):
+        if isinstance(value, int) and value in (401, 403, 429):
+            return value
+    return None
+
+
+def _ws_retry_after(exc: BaseException) -> Optional[str]:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    try:
+        return headers.get("retry-after") if headers is not None else None
+    except Exception:
+        return None
+
+
+async def _close_ws(ws: Any) -> None:
+    try:
+        close = getattr(ws, "close", None)
+        if close is not None:
+            result = close()
+            if asyncio.iscoroutine(result):
+                await result
+    except Exception:
+        pass
+
+
+async def _pump_feed(
+    feed: str,
+    ws: Any,
+    snapshot: Tuple[str, ...],
+    handler: Any,
+) -> bool:
+    """Receive messages until the connection fails or the subscription changes.
+
+    Returns ``True`` when the desired subscription set changed (caller should
+    reconnect and resubscribe), otherwise propagates the connection error.
+    """
+    state = _FEED_STATE[feed]
+    recv_task: Optional[asyncio.Task] = asyncio.create_task(ws.recv())
+    try:
+        while _RUNNING:
+            done, _ = await asyncio.wait({recv_task}, timeout=2.0)
+            if _desired(feed) != snapshot:
+                return True
+            if recv_task in done:
+                message = recv_task.result()
+                result = handler(message)
+                if result:
+                    state["last_tick_at"] = int(time.time())
+                recv_task = asyncio.create_task(ws.recv())
+        return False
+    finally:
+        if not recv_task.done():
+            recv_task.cancel()
+            await asyncio.gather(recv_task, return_exceptions=True)
+
+
+async def _run_feed(feed: str) -> None:
+    state = _FEED_STATE[feed]
+    backoff = 1.0
+    has_connected = False
+    while _RUNNING:
+        desired = _desired(feed)
+        if not desired:
+            state["connected"] = False
+            await asyncio.sleep(0.5)
+            backoff = 1.0
+            continue
+        key_base = "FINNHUB_API_KEY" if feed == "stocks" else "TWELVEDATA_API_KEY"
+        key: Optional[str] = None
+        if feed in ("stocks", "forex"):
+            key = key_pool.next_key(key_base)
+            if not key:
+                state["connected"] = False
+                await asyncio.sleep(2.0)
+                continue
+        ws: Any = None
+        intentional = False
+        try:
+            if feed == "crypto":
+                ws = await _open_ws(_binance_url(desired))
+                handler = _handle_binance_message
+            elif feed == "stocks":
+                ws = await _open_ws(_finnhub_url(key))
+                for sym in desired:
+                    await ws.send(json.dumps({"type": "subscribe", "symbol": sym}))
+                handler = _handle_finnhub_message
+            else:
+                ws = await _open_ws(_twelvedata_url(key))
+                await ws.send(json.dumps({
+                    "action": "subscribe",
+                    "params": {"symbols": ",".join(_fx_wire(s) for s in desired)},
+                }))
+                handler = _handle_twelvedata_message
+            state["connected"] = True
+            state["last_error"] = None
+            if has_connected:
+                state["reconnects"] = int(state.get("reconnects") or 0) + 1
+            has_connected = True
+            backoff = 1.0
+            logger.debug("Live feed %s connected (%d interests)", feed, len(desired))
+            changed = await _pump_feed(feed, ws, desired, handler)
+            if changed:
+                intentional = True
+                state["reconnects"] = int(state.get("reconnects") or 0) + 1
+                logger.debug("Live feed %s subscriptions changed; reconnecting", feed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never log URLs/tokens
+            state["connected"] = False
+            state["last_error"] = type(exc).__name__
+            if key and feed in ("stocks", "forex"):
+                handshake_status = _ws_failure_status(exc)
+                if handshake_status is not None:
+                    key_pool.note_failure(
+                        key_base,
+                        key,
+                        status_code=handshake_status,
+                        retry_after=_ws_retry_after(exc),
+                    )
+            logger.debug("Live feed %s disconnected: %s", feed, type(exc).__name__)
+            await asyncio.sleep(backoff)
+            backoff = min(30.0, backoff * 2.0)
+        finally:
+            state["connected"] = False
+            if ws is not None:
+                await _close_ws(ws)
+        if intentional:
+            await asyncio.sleep(0.05)
+    state["connected"] = False
+
+
+async def start() -> bool:
+    """Start the streaming feeds. Lazy/no-op in tests or when live data is off."""
+    global _RUNNING, _FEED_TASKS
+    if settings.ENVIRONMENT == "test" or not settings.ENABLE_LIVE_DATA:
+        return False
+    if _RUNNING and any(not task.done() for task in _FEED_TASKS):
+        return False
+    _RUNNING = True
+    _FEED_TASKS = [
+        asyncio.create_task(_run_feed(feed), name=f"live-feed-{feed}")
+        for feed in ("crypto", "stocks", "forex")
+    ]
+    logger.info("Live tick feeds started (crypto/stocks/forex)")
+    return True
+
+
+async def stop() -> None:
+    global _RUNNING, _FEED_TASKS
+    _RUNNING = False
+    tasks = list(_FEED_TASKS)
+    _FEED_TASKS = []
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for state in _FEED_STATE.values():
+        state["connected"] = False
+
+
+def status() -> Dict[str, Any]:
+    """Secret-free live feed health snapshot for /api/chart/live/status."""
+    enabled = bool(settings.ENABLE_LIVE_DATA and settings.ENVIRONMENT != "test")
+    feeds: Dict[str, Any] = {}
+    key_envs = {"stocks": "FINNHUB_API_KEY", "forex": "TWELVEDATA_API_KEY"}
+    for feed, label in (("crypto", "binance"), ("stocks", "finnhub"), ("forex", "twelvedata")):
+        state = _FEED_STATE.get(feed) or {}
+        key_env = key_envs.get(feed)
+        feeds[feed] = {
+            "provider": label,
+            "connected": bool(state.get("connected")),
+            "interests": len(_INTERESTS.get(feed) or {}),
+            "cap": _FEED_CAPS[feed],
+            "keys_configured": len(key_pool.keys_for(key_env)) if key_env else 0,
+            "keys_available": key_pool.available_count(key_env) if key_env else 0,
+            "last_tick_at": state.get("last_tick_at"),
+            "last_error": state.get("last_error"),
+            "reconnects": int(state.get("reconnects") or 0),
+        }
+    return {
+        "enabled": enabled,
+        "running": bool(_RUNNING and any(not t.done() for t in _FEED_TASKS)),
+        "feeds": feeds,
+        "tick_count": len(_ticks),
+    }

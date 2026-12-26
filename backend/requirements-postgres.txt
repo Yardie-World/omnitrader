@@ -1,0 +1,4 @@
+# Postgres / TimescaleDB drivers. Only needed when DATABASE_URL points at
+# Postgres (docker-compose enables this automatically).
+asyncpg==0.30.0
+psycopg2-binary==2.9.9
