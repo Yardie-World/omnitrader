@@ -366,5 +366,6 @@ rewrites:
 
 ## License
 
-Provided as-is for research and education. Trading involves substantial risk;
-this software is not investment advice.
+MIT License - Copyright (c) 2026 John Macharia Mwangi (Yardie-World). See [`LICENSE`](LICENSE).
+
+The software is provided "as is", without warranty of any kind. Trading involves substantial risk of loss; nothing in this project is investment advice. Third-party components and optional upstream engines remain under their own licenses.
