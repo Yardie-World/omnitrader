@@ -33,6 +33,10 @@ export default function IndicatorModal({ open, instances, onClose, onAdd, onRemo
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<FilterCat>('All');
   const searchRef = useRef<HTMLInputElement>(null);
+  // Live ticks re-render the chart constantly; never reset the modal's filter
+  // or search just because the parent passed a new onClose function identity.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -42,7 +46,7 @@ export default function IndicatorModal({ open, instances, onClose, onAdd, onRemo
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -50,7 +54,7 @@ export default function IndicatorModal({ open, instances, onClose, onAdd, onRemo
       window.clearTimeout(t);
       window.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

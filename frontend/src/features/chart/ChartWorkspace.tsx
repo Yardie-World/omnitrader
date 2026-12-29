@@ -837,6 +837,10 @@ export default function ChartWorkspace() {
   // ------------------------------------------------------------------ //
   const [searchOpen, setSearchOpen] = useState(false);
   const modalOpen = searchOpen || indicatorModalOpen;
+  // Stable close handlers: modals key their open/reset effect on `open` only,
+  // but stable callbacks also avoid needless prop churn on live-tick renders.
+  const closeSearch = useCallback(() => setSearchOpen(false), []);
+  const closeIndicatorModal = useCallback(() => setIndicatorModalOpen(false), []);
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
 
@@ -1317,12 +1321,12 @@ export default function ChartWorkspace() {
         activeSymbol={payload?.symbol ?? symbol}
         sources={sources}
         onSelect={selectSymbol}
-        onClose={() => setSearchOpen(false)}
+        onClose={closeSearch}
       />
       <IndicatorModal
         open={indicatorModalOpen}
         instances={indicators}
-        onClose={() => setIndicatorModalOpen(false)}
+        onClose={closeIndicatorModal}
         onAdd={addIndicator}
         onRemove={removeIndicator}
         onUpdate={updateIndicator}

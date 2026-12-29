@@ -56,6 +56,11 @@ export default function SymbolSearchModal({
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  // Keep the latest onClose without making it an effect dependency: the parent
+  // re-renders on live ticks/polls, and a changed onClose identity must never
+  // reset the modal (query, selected category, results) while it is open.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -70,7 +75,7 @@ export default function SymbolSearchModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -78,7 +83,7 @@ export default function SymbolSearchModal({
       window.clearTimeout(t);
       window.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const categories = useMemo(() => {
     const fromCatalog = catalog?.categories ?? [
