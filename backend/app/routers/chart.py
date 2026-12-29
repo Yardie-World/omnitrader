@@ -59,8 +59,66 @@ async def chart_sources(user: User = Depends(get_current_user)):
         if policy == "official"
         else "keyed providers -> yahoo -> ccxt -> synthetic"
     )
+    # Live streaming venues are separate from historical data providers: these
+    # feed the real-time tick store keyless (crypto exchanges + CNBC/gold-api
+    # tape) and power the multi-chart source selector.
+    live_enabled = bool(chart_data.settings.ENABLE_LIVE_DATA)
+    stream_specs = [
+        {
+            "id": "binance",
+            "label": "Binance (real-time WS)",
+            "kind": "keyless",
+            "asset_classes": ["crypto"],
+            "coverage": "Keyless public WebSocket ticker stream — primary crypto venue (CCXT history)",
+            "configured": True,
+            "enabled": live_enabled,
+            "docs": "https://developers.binance.com",
+            "official": True,
+            "policy_blocked": False,
+            "note": "No API key needed for market data.",
+        },
+        {
+            "id": "bybit",
+            "label": "Bybit (real-time WS)",
+            "kind": "keyless",
+            "asset_classes": ["crypto"],
+            "coverage": "Keyless Bybit v5 public WebSocket ticker stream (also automatic failover for Binance)",
+            "configured": True,
+            "enabled": live_enabled,
+            "docs": "https://bybit-exchange.github.io/docs/v5/websocket/public/ticker",
+            "official": True,
+            "policy_blocked": False,
+            "note": "No API key needed for market data.",
+        },
+        {
+            "id": "okx",
+            "label": "OKX (real-time WS)",
+            "kind": "keyless",
+            "asset_classes": ["crypto"],
+            "coverage": "Keyless OKX v5 public WebSocket ticker stream (also automatic failover for Binance)",
+            "configured": True,
+            "enabled": live_enabled,
+            "docs": "https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-tickers-channel",
+            "official": True,
+            "policy_blocked": False,
+            "note": "No API key needed for market data.",
+        },
+        {
+            "id": "keyless_tape",
+            "label": "Keyless tape (CNBC + gold-api)",
+            "kind": "keyless",
+            "asset_classes": ["forex", "stock", "etf", "index", "commodity"],
+            "coverage": "CNBC quote cache (FX majors, indices, futures, US stocks) + gold-api.com spot metals (XAU/XAG/XPT/XPD)",
+            "configured": True,
+            "enabled": live_enabled,
+            "docs": "https://api.gold-api.com",
+            "official": False,
+            "policy_blocked": False,
+            "note": "Keyless fallback tape; 8 s polling for symbols on screen.",
+        },
+    ]
     return {
-        "sources": specs,
+        "sources": specs + stream_specs,
         "configured_keyed": providers.configured_providers(),
         "order": order,
         "feed_policy": policy,
@@ -74,10 +132,11 @@ async def chart_ohlcv(
     symbol: str = Query(..., min_length=1, max_length=32, description="Ticket, e.g. AAPL, BTC/USDT, EURUSD, ^GSPC, GC=F"),
     interval: str = Query("1d", max_length=8, description="1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w, 1M"),
     limit: int = Query(600, ge=10, le=chart_data.MAX_CHART_BARS, description="Maximum number of bars to return"),
+    source: str = Query("auto", max_length=24, description="Live source preference: auto, binance, bybit, okx, twelvedata, finnhub, keyless"),
     user: User = Depends(get_current_user),
 ):
     try:
-        return await chart_data.get_chart_ohlcv(symbol, interval, limit)
+        return await chart_data.get_chart_ohlcv(symbol, interval, limit, source=source)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # pragma: no cover - defensive
@@ -88,6 +147,7 @@ async def chart_ohlcv(
 @router.get("/quotes")
 async def chart_quotes(
     symbols: str = Query(..., min_length=1, max_length=640, description="Comma-separated symbols (max 40)"),
+    source: str = Query("auto", max_length=24, description="Live source preference: auto, binance, bybit, okx, twelvedata, finnhub, keyless"),
     user: User = Depends(get_current_user),
 ):
     wanted = [s for s in (part.strip() for part in symbols.split(",")) if s]
@@ -105,7 +165,10 @@ async def chart_quotes(
             valid.append(sym)
     if not valid:
         raise HTTPException(status_code=400, detail="Invalid symbols")
-    quotes = await chart_data.get_quotes(valid)
+    try:
+        quotes = await chart_data.get_quotes(valid, source=source)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"quotes": quotes, "requested": len(wanted), "returned": len(quotes)}
 
 

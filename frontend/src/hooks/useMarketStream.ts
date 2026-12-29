@@ -9,6 +9,8 @@ export interface LiveTick {
   /** Unix epoch seconds (exchange / tick source timestamp). */
   ts: number;
   source: string;
+  /** The source requested in the subscription ("auto" or binance/bybit/okx/…). */
+  for_source?: string;
   open?: number;
   high?: number;
   low?: number;
@@ -16,41 +18,71 @@ export interface LiveTick {
   change_pct?: number;
 }
 
+/** A symbol, optionally pinned to one live source (multi-chart panels). */
+export type StreamItem = string | { symbol: string; source?: string };
+
 const MAX_STREAM_SYMBOLS = 20;
+const VALID_SOURCES = new Set(['auto', 'binance', 'bybit', 'okx', 'twelvedata', 'finnhub', 'keyless']);
+
+interface Subscription {
+  symbol: string;
+  source: string;
+}
+
+function normalizeSubscriptions(items: StreamItem[]): Subscription[] {
+  const out: Subscription[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const rawSymbol = typeof item === 'string' ? item : item?.symbol;
+    const rawSource = typeof item === 'string' ? 'auto' : item?.source || 'auto';
+    const symbol = String(rawSymbol || '').trim().toUpperCase();
+    if (!symbol) continue;
+    let source = String(rawSource).trim().toLowerCase() || 'auto';
+    if (!VALID_SOURCES.has(source)) source = 'auto';
+    const key = `${source}|${symbol}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ symbol, source });
+    if (out.length >= MAX_STREAM_SYMBOLS) break;
+  }
+  return out;
+}
 
 /**
  * Subscribe to the authenticated market WebSocket and deliver live ticks.
  *
- * - No-ops when there is no auth token.
- * - Re-subscribes when the symbol list changes (max 20 per socket, matching
- *   the backend cap; the rest of a large watchlist still updates via polling).
- * - Reconnects with exponential backoff (1s → 20s) and closes cleanly on unmount.
+ * Accepts plain symbols (`"BTC/USDT"` → newest venue) or pinned subscriptions
+ * (`{ symbol: "BTC/USDT", source: "bybit" }`) so several charts can show
+ * different venues side by side. No-ops without a token; re-subscribes when
+ * the list changes (max 20 per socket); reconnects with exponential backoff.
  */
 export function useMarketStream(
-  symbols: string[],
+  symbols: StreamItem[],
   onTick: (tick: LiveTick) => void,
   enabled = true,
 ): { connected: boolean } {
   const token = useAuthStore((s) => s.token);
   const handlerRef = useRef(onTick);
   handlerRef.current = onTick;
-  const symbolsRef = useRef<string[]>([]);
+  const symbolsRef = useRef<Subscription[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
 
-  const list = symbols.slice(0, MAX_STREAM_SYMBOLS);
-  const key = list.join(',');
+  const list = normalizeSubscriptions(symbols);
+  const key = list.map((s) => `${s.source}|${s.symbol}`).join(',');
   symbolsRef.current = list;
 
-  useEffect(() => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(JSON.stringify({ action: 'subscribe', symbols: symbolsRef.current }));
-      } catch {
-        /* socket is closing; reconnect handler will resubscribe */
-      }
+  const sendSubscribe = (ws: WebSocket | null) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ action: 'subscribe', symbols: symbolsRef.current }));
+    } catch {
+      /* socket is closing; reconnect handler will resubscribe */
     }
+  };
+
+  useEffect(() => {
+    sendSubscribe(wsRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
@@ -88,13 +120,7 @@ export function useMarketStream(
         }
         attempts = 0;
         setConnected(true);
-        if (symbolsRef.current.length > 0) {
-          try {
-            ws.send(JSON.stringify({ action: 'subscribe', symbols: symbolsRef.current }));
-          } catch {
-            /* ignore */
-          }
-        }
+        sendSubscribe(ws);
       };
       ws.onmessage = (event) => {
         try {

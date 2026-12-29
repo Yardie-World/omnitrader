@@ -12,6 +12,7 @@ import IndicatorModal from './IndicatorModal';
 import SymbolSearchModal, { normalizeSymbolInput } from './SymbolSearchModal';
 import WatchlistPanel from './WatchlistPanel';
 import BottomPanel, { type BottomTab } from './BottomPanel';
+import MultiChartWorkspace from './MultiChartWorkspace';
 import { makeAlert } from './AlertsPanel';
 import { useDrawings } from './hooks/useDrawings';
 import type {
@@ -163,6 +164,23 @@ export default function ChartWorkspace() {
   const [view3d, setView3d] = useState(false);
   const [can3d] = useState<boolean>(() => supportsWebGL());
   const handle3dRef = useRef<Chart3DHandle | null>(null);
+  // Multi-chart split mode survives reloads; single-chart polling/streaming is
+  // paused while split view is active (each panel has its own subscriptions).
+  const [multi, setMulti] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('omnitrader_multichart_mode') === '1';
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (multi) localStorage.setItem('omnitrader_multichart_mode', '1');
+      else localStorage.removeItem('omnitrader_multichart_mode');
+    } catch {
+      /* ignore */
+    }
+  }, [multi]);
 
   // URL <-> state sync. `lastUrlSymbolRef` remembers the symbol the URL was
   // last synchronised with, so each side only reacts to *external* changes.
@@ -239,13 +257,14 @@ export default function ChartWorkspace() {
   );
 
   useEffect(() => {
+    if (multi) return;
     fetchSeries(symbol, interval, 'initial');
     const intraday = interval !== '1d' && interval !== '1w' && interval !== '1M';
     const id = window.setInterval(() => {
       if (!document.hidden && !seriesBusy.current) fetchSeries(symbol, interval, 'silent');
     }, intraday ? POLL_INTRADAY_MS : POLL_DAILY_MS);
     return () => window.clearInterval(id);
-  }, [symbol, interval, fetchSeries]);
+  }, [symbol, interval, fetchSeries, multi]);
 
   const handleRefresh = useCallback(() => {
     fetchSeries(symbol, interval, 'refresh');
@@ -402,12 +421,13 @@ export default function ChartWorkspace() {
   }, []);
 
   useEffect(() => {
+    if (multi) return;
     fetchQuotes(watchlist, true);
     const id = window.setInterval(() => {
       if (!document.hidden && !quotesBusy.current) fetchQuotes(watchlist, false);
     }, POLL_MS);
     return () => window.clearInterval(id);
-  }, [watchlist, fetchQuotes]);
+  }, [watchlist, fetchQuotes, multi]);
 
   // Refresh immediately when the tab becomes visible, regains focus or comes
   // back online instead of waiting for the next poll tick.
@@ -468,7 +488,7 @@ export default function ChartWorkspace() {
     else if (tickTimerRef.current == null) tickTimerRef.current = window.setTimeout(flush, wait);
   }, []);
 
-  const { connected: streamConnected } = useMarketStream(streamSymbols, applyLiveTick);
+  const { connected: streamConnected } = useMarketStream(streamSymbols, applyLiveTick, !multi);
 
   // Switching symbol discards any queued tick for the previous instrument.
   useEffect(() => {
@@ -919,6 +939,42 @@ export default function ChartWorkspace() {
   }, [selectedId, activeTool, drawings, deleteObject, undo, redo, toggleFullscreen]);
 
   // ------------------------------------------------------------------ //
+  // Multi-chart split workspace
+  // ------------------------------------------------------------------ //
+  const openMulti = useCallback(() => setMulti(true), []);
+  const openFromMulti = useCallback(
+    (p: { symbol: string; interval: ChartInterval; chartType: ChartType }) => {
+      setSymbol(p.symbol);
+      setIntervalValue(p.interval);
+      setChartType(p.chartType);
+      setMulti(false);
+    },
+    [],
+  );
+
+  if (multi) {
+    return (
+      <div
+        ref={rootRef}
+        className="flex h-full min-h-0 flex-col"
+        style={{ background: TV.bg, color: TV.text }}
+        data-testid="chart-workspace"
+      >
+        <MultiChartWorkspace
+          catalog={catalog}
+          loadingCatalog={catalogLoading}
+          sources={sources}
+          initialSymbol={payload?.symbol ?? symbol}
+          initialInterval={interval}
+          initialChartType={chartType}
+          onExit={() => setMulti(false)}
+          onOpenFull={openFromMulti}
+        />
+      </div>
+    );
+  }
+
+  // ------------------------------------------------------------------ //
   // Render
   // ------------------------------------------------------------------ //
   const legendColor = hoverBar ? (hoverBar.close >= hoverBar.open ? TV.up : TV.down) : TV.text;
@@ -955,6 +1011,7 @@ export default function ChartWorkspace() {
         isFullscreen={isFullscreen}
         onToggleFullscreen={toggleFullscreen}
         streamConnected={streamConnected}
+        onToggleMulti={openMulti}
       />
 
       <div className="flex min-h-0 flex-1">

@@ -259,10 +259,15 @@ export const apiHelpers = {
   getChartCatalog: () => api.get('/chart/catalog'),
   getChartSearch: (q: string, category = 'all', limit = 200) =>
     api.get('/chart/search', { params: { q, category, limit } }),
-  getChartOhlcv: (symbol: string, interval: string, limit = 600) =>
-    api.get('/chart/ohlcv', { params: { symbol, interval, limit }, timeout: 45000 }),
-  getChartQuotes: (symbols: string[]) =>
-    api.get('/chart/quotes', { params: { symbols: symbols.join(',') } }),
+  getChartOhlcv: (symbol: string, interval: string, limit = 600, source = 'auto') =>
+    api.get('/chart/ohlcv', {
+      params: { symbol, interval, limit, ...(source && source !== 'auto' ? { source } : {}) },
+      timeout: 45000,
+    }),
+  getChartQuotes: (symbols: string[], source = 'auto') =>
+    api.get('/chart/quotes', {
+      params: { symbols: symbols.join(','), ...(source && source !== 'auto' ? { source } : {}) },
+    }),
   getChartScreener: (category: string, limit = 60) =>
     api.get('/chart/screener', { params: { category, limit } }),
   getChartSources: () => api.get('/chart/sources'),

@@ -4,6 +4,7 @@ import {
   Camera,
   ChartCandlestick,
   ChevronDown,
+  LayoutGrid,
   Maximize2,
   Minimize2,
   Plus,
@@ -43,6 +44,8 @@ interface Props {
   onToggleFullscreen: () => void;
   /** True while the /ws/market real-time stream is connected. */
   streamConnected?: boolean;
+  /** Switch to the multi-chart split workspace. */
+  onToggleMulti?: () => void;
 }
 
 const btnBase =
@@ -67,6 +70,7 @@ export default function ChartTopBar({
   isFullscreen,
   onToggleFullscreen,
   streamConnected = false,
+  onToggleMulti,
 }: Props) {
   const quote = payload?.quote;
   const up = (quote?.change ?? 0) >= 0;
@@ -285,6 +289,20 @@ export default function ChartTopBar({
         >
           <CalendarRange size={14} />
         </button>
+        {onToggleMulti && (
+          <button
+            type="button"
+            onClick={onToggleMulti}
+            title="Multi-chart split workspace — several symbols & live sources (Binance, Bybit, OKX, Twelve Data, Finnhub, keyless tape) side by side"
+            aria-label="Open multi-chart split workspace"
+            data-testid="open-multi-chart"
+            className="flex h-7 items-center gap-1 rounded px-1.5 text-[10px] font-semibold transition-colors hover:bg-overlay/5"
+            style={{ color: TV.textDim }}
+          >
+            <LayoutGrid size={14} />
+            <span className="hidden lg:inline">Split</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onRefresh}

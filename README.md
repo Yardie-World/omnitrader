@@ -32,17 +32,21 @@ React.
 > advice. Past performance does not predict future results.
 
 > 📡 **Real-time data, including forex & metals — and what is free.** Crypto
-> ticks stream keyless from **Binance** (with automatic **Bybit** and **OKX**
-> failover), so crypto real-time data costs nothing beyond hosting. **XAUUSD,
-> XAGUSD, EURUSD, GBPUSD, USDJPY, indices and other FX/metals are supported**:
-> live ticks arrive from Twelve Data's WebSocket when a free key is configured,
-> with a **keyless fallback tape** (CNBC quote cache for FX/indices/futures and
-> gold-api.com for spot metals) so charts keep updating without any paid key.
-> US stock trades stream from Finnhub when keyed and otherwise fall back to the
-> keyless tape. Depth data requires the keyed vendor/broker path. Forex/spot
-> metals are OTC (no central order book) and free feeds can lag or differ
-> slightly between providers — the UI badges every series with its true source
-> and freshness.
+> ticks stream keyless from **Binance, Bybit and OKX simultaneously** (each
+> venue keeps its own live quote; Binance is the default/headline and automatic
+> failover covers outages), so crypto real-time data costs nothing beyond
+> hosting. **XAUUSD, XAGUSD, EURUSD, GBPUSD, USDJPY, indices and other
+> FX/metals are supported**: live ticks arrive from Twelve Data's WebSocket
+> when a free key is configured, with a **keyless fallback tape** (CNBC quote
+> cache for FX/indices/futures and gold-api.com for spot metals) so charts keep
+> updating without any paid key. US stock trades stream from Finnhub when keyed
+> and otherwise fall back to the keyless tape. The **multi-chart split
+> workspace** lets you place charts from different sources side by side (e.g.
+> BTC/USDT · Binance, BTC/USDT · Bybit, XAUUSD · Twelve Data, EURUSD · Keyless
+> tape, AAPL · Finnhub). Depth data requires the keyed vendor/broker path.
+> Forex/spot metals are OTC (no central order book) and free feeds can lag or
+> differ slightly between providers — the UI badges every series with its true
+> source and freshness.
 
 ---
 
@@ -221,15 +225,33 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   without waiting for the REST poll; a top-bar pill shows `stream live` or
   `polling`. Screener, technicals gauge, price alerts, watchlist and snapshot
   export are built in. Every series is
-  badged with its true upstream (`LIVE · YAHOO`, `LIVE · POLYGON`,
-  `LIVE · TWELVEDATA`, `LIVE · ALPACA`, `LIVE · CCXT`, `SYNTHETIC DATA`) across
-  a global feed chain: keyed providers → Yahoo → CCXT exchanges → simulator
-  (`DATA_FEED_POLICY=official` skips Yahoo and OpenBB so only documented keyed
-  APIs, direct exchange APIs and the labelled simulator remain; there is no
-  keyless official global stock/ETF/FX feed). See [`docs/CHART.md`](docs/CHART.md).
+  badged with its true upstream (`LIVE · BINANCE`, `LIVE · BYBIT`, `LIVE · OKX`,
+  `LIVE · TWELVEDATA`, `LIVE · FINNHUB`, `LIVE · GOLDAPI`, `LIVE · CNBC`,
+  `LIVE · YAHOO`, `LIVE · POLYGON`, `LIVE · ALPACA`, `LIVE · CCXT`,
+  `SYNTHETIC DATA`) across a global feed chain: keyed providers → Yahoo → CCXT
+  exchanges → simulator (`DATA_FEED_POLICY=official` skips Yahoo and OpenBB so
+  only documented keyed APIs, direct exchange APIs and the labelled simulator
+  remain; there is no keyless official global stock/ETF/FX feed). The symbol
+  search / watchlist "Global feeds" inventory lists the live streaming venues
+  too: **Binance (real-time WS)**, **Bybit (real-time WS)**, **OKX (real-time
+  WS)** and the **keyless tape (CNBC + gold-api)**. See
+  [`docs/CHART.md`](docs/CHART.md).
+- **Multi-chart split workspace** (the **Split** button in the chart top bar):
+  divide the screen into an auto grid or fixed **2×1 / 1×2 / 2×2 / 3×2 / 3×3**
+  layouts. **Add chart** adds panels (up to 9); each panel has its own **symbol,
+  interval, chart type, live source, indicators and drawings**. Live sources
+  can be pinned per panel: crypto → **Auto / Binance / Bybit / OKX**; FX &
+  metals → **Auto / Twelve Data / Keyless tape**; stocks/ETFs → **Auto /
+  Finnhub / Keyless tape**; indices/commodities → **Auto / Keyless tape**.
+  Panels are rearranged by **dragging the ⠿ handle** onto another panel or with
+  the ‹ › buttons; each can be refreshed, opened in the full single-chart
+  workspace, or closed (closing the last one returns to single view). Layout,
+  panels, sources and indicators persist in browser storage and split mode
+  survives reloads. One shared `/ws/market` socket streams all panels with
+  per-panel source pinning.
 - **Settings → Live Data**: real-time provider health card (crypto/stocks/forex
   provider, connected state, watched symbols, last tick age, reconnects,
-  Binance→Bybit→OKX failover state) plus keyless CNBC/gold-api tape counters;
+  Binance/Bybit/OKX venue states) plus keyless CNBC/gold-api tape counters;
   auto-refreshes every 10 s while visible. Tokens/keys are never shown.
 - **Settings → Data & Brokers**: masked credential manager for 19 integrations
   across market data (Massive/Polygon, Twelve Data, Tiingo, Alpha Vantage,
@@ -237,13 +259,17 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   whose keys also power Alpaca Market Data) and Telegram. Saves to
   `backend/.env`, hot-reloads the API and runs read-only probes. Raw keys are
   never returned. A CLI helper lives at `scripts\setup_api_keys.ps1`.
+  **Binance, Bybit, OKX and the keyless CNBC/gold-api tape need no key** — they
+  are always on for market data and visible under Settings → Live Data; keys
+  are only optional upgrades for stocks (Finnhub), FX/metals history (Twelve
+  Data) and extra chart/data providers.
 
 ### Infra
 - Docker Compose (dev + prod), Nginx reverse proxy, Prometheus + Grafana,
   health checks, Makefile, TLS script.
 
 ### Tested
-`908` backend tests (engine determinism, no-look-ahead, causal features, risk
+`915` backend tests (engine determinism, no-look-ahead, causal features, risk
 limits, optimizer weights, ML pipeline, all broker adapters, LLM client + AI
 provider registry (encryption at rest, key redaction, SSRF rules, CRUD,
 ownership isolation, test/probe, agent review), credential storage (masking,
@@ -261,7 +287,9 @@ Demo-only enforcement**, **TCA shortfall math**, symbol-injection defenses,
 Keltner, RSI-2, OBV, MFI, VWAP…)**, **the seven new evidence-based strategies**
 in the vectorised and event-driven engines + optimizer grids, **Binance-first
 crypto stream handlers with Bybit/OKX failover and `/ws/market` tick push**,
-full API smoke + agent lifecycle + execution + backtest + chart workspace
+**per-source tick storage and source-pinned subscriptions/queries (Binance,
+Bybit, OKX, Twelve Data, Finnhub, keyless) plus delayed-flag clearing on fresh
+ticks**, full API smoke + agent lifecycle + execution + backtest + chart workspace
 (prev-close semantics, global feed chain, multi-exchange CCXT, screener
 caching, CORS-on-429).
 Run with `make test-backend`.
@@ -404,23 +432,30 @@ every prediction is genuinely out-of-sample.
 
 | Market | Streaming source | Free? | Notes |
 |---|---|---|---|
-| **Crypto** (`BTC/USDT`, `ETH/USDT`, …) | **Binance** public WebSocket (primary) → automatic **Bybit** → **OKX** failover; CCXT for history | **Yes, keyless** | Public exchange streams; no key or subscription. Cap 60 symbols per feed. |
+| **Crypto** (`BTC/USDT`, `ETH/USDT`, …) | **Binance, Bybit and OKX** public WebSockets stream **concurrently** (each keeps its own live tick; Binance is the default/headline, automatic failover on outage); CCXT history is pinned to the chosen venue | **Yes, keyless** | Public exchange streams; no key or subscription. Cap 60 symbols per feed. Multi-chart panels can pin `binance`, `bybit` or `okx` per chart. |
 | **US stocks / ETFs** (`AAPL`, `SPY`, …) | **Finnhub** WebSocket (keyed); keyless CNBC tape fallback | Free Finnhub tier / keyless fallback | Keyed Finnhub gives tick-by-tick US trades; without it the 8 s CNBC tape updates quotes. |
 | **Forex majors & crosses** (`EURUSD`, `GBPUSD`, `USDJPY`, …) | **Twelve Data** WebSocket (keyed) + keyless **CNBC** tape | Free Twelve Data tier / keyless fallback | Works with or without a key. OTC market — no central order book. |
 | **Spot metals** (`XAUUSD`, `XAGUSD`, `XPTUSD`, `XPDUSD`) | **Twelve Data** WebSocket (keyed) + keyless **gold-api.com** tape | Free tier / keyless fallback | Real-time spot ticks and chart overlays; history from Twelve Data. |
 | **Futures & indices** (`GC=F`, `CL=F`, `^GSPC`, …) | Keyed providers / Yahoo (delayed) + keyless CNBC quote tape | Free (delayed bars, live-ish quote tape) | Yahoo futures quotes are marked DELAYED; the tape gives fresher quotes for on-screen symbols. |
 
 - **Push, not just polling**: the chart/watchlist opens an authenticated
-  `/ws/market` WebSocket; subscribing registers feed interest, the backend
-  flushes fresh ticks every ~0.75 s, and the UI merges them into the header
-  price, watchlist rows and forming candle (coalesced to ~2.5 repaints/sec)
-  while REST polls reconcile authoritative OHLCV every 6–15 s.
-- **Transparency**: the chart header shows `LIVE · BINANCE` / `LIVE · FINNHUB`
-  / `LIVE · TWELVEDATA` / `LIVE · GOLDAPI` / `DELAYED · YAHOO` /
-  `SYNTHETIC DATA` plus `stream live` or `polling`, live-tick age, and
-  market-closed status. `GET /api/chart/live/status` reports each feed's
-  provider, connection state, last-tick time and (for crypto) the active
-  primary/fallback venues without leaking any token.
+  `/ws/market` WebSocket; subscribing registers feed interest and may pin a
+  source (`{"symbol":"BTC/USDT","source":"bybit"}`), the backend flushes fresh
+  ticks every ~0.75 s, and the UI merges them into the header price, watchlist
+  rows and forming candle (coalesced to ~2.5 repaints/sec) while REST polls
+  reconcile authoritative OHLCV every 6–15 s. `GET /api/chart/ohlcv` and
+  `/api/chart/quotes` accept `source=auto|binance|bybit|okx|twelvedata|finnhub|keyless`.
+- **No false DELAYED badges**: a fresh streaming tick clears inherited
+  `delayed`/`stale` flags on both chart payloads and watchlist quote rows
+  (previously XAUUSD/EURUSD stayed orange `DELAYED` even while Twelve Data /
+  gold-api / CNBC ticks were arriving), and OTC FX/metals ticks stay overlaid
+  for up to 3 minutes on 1m charts during quiet periods.
+- **Transparency**: the chart header shows `LIVE · BINANCE` / `LIVE · BYBIT` /
+  `LIVE · OKX` / `LIVE · FINNHUB` / `LIVE · TWELVEDATA` / `LIVE · GOLDAPI` /
+  `LIVE · CNBC` / `DELAYED · YAHOO` / `SYNTHETIC DATA` plus `stream live` or
+  `polling`, live-tick age, and market-closed status. `GET /api/chart/live/status`
+  reports each feed's provider, connection state, last-tick time and per-venue
+  crypto states (`venues.binance/bybit/okx`) without leaking any token.
 - **Limits**: free feeds can lag, throttle or differ slightly between
   providers; depth/L2 order-book data requires the keyed vendor/broker path;
   forex and spot metals are OTC (no exchange order book). Nothing here is a
@@ -551,13 +586,13 @@ See `.env.example` and `.env.production.example`.
 | GET | `/api/execution/tca` | Transaction-cost analysis (implementation shortfall, coverage, fees) |
 | GET/POST | `/api/models` · `/api/models/train` | Model registry + training |
 | GET | `/api/market/quote` · `/api/market/ohlcv` | Market data |
-| GET | `/api/chart/catalog` · `/api/chart/ohlcv` · `/api/chart/quotes` · `/api/chart/screener` · `/api/chart/sources` | Chart Terminal (bars, quotes, screener, global feed inventory) |
+| GET | `/api/chart/catalog` · `/api/chart/ohlcv` · `/api/chart/quotes` · `/api/chart/screener` · `/api/chart/sources` | Chart Terminal (bars, quotes, screener, feed inventory incl. Binance/Bybit/OKX/keyless tape); `ohlcv` & `quotes` accept `source=auto\|binance\|bybit\|okx\|twelvedata\|finnhub\|keyless` |
 | GET | `/api/chart/live/status` · `/api/chart/tape/status` | Secret-free live-feed health (Binance/Bybit/OKX, Finnhub, Twelve Data; keyless CNBC/gold-api tape) |
 | GET | `/api/prediction/markets` | PMXT / Polymarket / Kalshi |
 | POST | `/api/portfolio/optimize` · `/api/portfolio/positions` | Portfolio + risk |
 | GET | `/api/portfolio/risk-analytics` | VaR/CVaR/correlation |
 | POST | `/api/sentiment/analyze` | Sentiment |
-| WS | `/ws/market` | Authenticated real-time ticks (~0.75 s push) + quote safety net |
+| WS | `/ws/market` | Authenticated real-time ticks (~0.75 s push) + quote safety net; subscriptions may pin a source per symbol |
 | GET | `/api/health` · `/api/metrics` | Health / Prometheus |
 
 ---
@@ -580,7 +615,7 @@ omnitrader/
 │   │   └── main.py
 │   ├── alembic/           # migrations (portable)
 │   ├── scripts/           # seed_db.py, demo.py
-│   ├── tests/             # pytest suite (908 tests)
+│   ├── tests/             # pytest suite (915 tests)
 │   └── requirements*.txt
 ├── frontend/              # React + Vite + TS
 ├── agents/                # optional external-framework adapters

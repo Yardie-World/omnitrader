@@ -268,6 +268,10 @@ def tick_market_open(info: Dict[str, Any], now_ts: Optional[int] = None) -> bool
 # In-memory tick store
 # --------------------------------------------------------------------------- #
 _ticks: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+# Per-(source, symbol) ticks so several venues (Binance / Bybit / OKX) and
+# keyed providers can be shown side by side in multi-source charts.
+_SOURCE_TICKS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_SOURCE_TICKS_MAX = 2048
 _TICKS_MAX = 512
 _TICK_MAX_AGE = 300.0
 _TICK_FUTURE_SKEW = 5.0
@@ -346,22 +350,12 @@ def _store_tick(
     now = time.time()
     if stamp > now + _TICK_FUTURE_SKEW or now - stamp > _TICK_MAX_AGE:
         return None
-    # The same instrument can be addressed as a pair (BTC/USDT) or compact
-    # (BTCUSDT). Collapse aliases to one entry so an older print can never
-    # shadow a newer one through a different spelling.
-    aliases = _lookup_keys(sym)
-    if any(
-        int((_ticks.get(key) or {}).get("ts") or 0) > stamp
-        for key in aliases
-    ):
-        return None
-    for key in aliases:
-        _ticks.pop(key, None)
+    source_name = str(source or "live")
     tick: Dict[str, Any] = {
         "symbol": sym,
         "price": px,
         "ts": int(stamp),
-        "source": str(source or "live"),
+        "source": source_name,
         "received_at": now,
     }
     for key in ("open", "high", "low"):
@@ -388,6 +382,40 @@ def _store_tick(
             continue
         if math.isfinite(num):
             tick[key] = num
+
+    # The same instrument can be addressed as a pair (BTC/USDT) or compact
+    # (BTCUSDT). Collapse aliases to one canonical key so an older print can
+    # never shadow a newer one through a different spelling.
+    aliases = _lookup_keys(sym)
+    canonical = next((k for k in aliases if "/" in k), aliases[0])
+
+    # Per-source store: reject only an older print from the *same* source so
+    # each venue/provider keeps its own latest quote even when another source
+    # is ahead by a second.
+    src_aliases = [f"{source_name}|{k}" for k in aliases]
+    prev_src_ts = max(
+        (int((_SOURCE_TICKS.get(k) or {}).get("ts") or 0) for k in src_aliases),
+        default=0,
+    )
+    if prev_src_ts > int(stamp):
+        return None
+    for key in src_aliases:
+        _SOURCE_TICKS.pop(key, None)
+    src_key = f"{source_name}|{canonical}"
+    _SOURCE_TICKS[src_key] = dict(tick)
+    _SOURCE_TICKS.move_to_end(src_key)
+    while len(_SOURCE_TICKS) > _SOURCE_TICKS_MAX:
+        _SOURCE_TICKS.popitem(last=False)
+
+    # Headline tick: an older print from another venue is kept in the
+    # per-source store above but never regresses the shared primary tick.
+    if any(
+        int((_ticks.get(key) or {}).get("ts") or 0) > int(stamp)
+        for key in aliases
+    ):
+        return None
+    for key in aliases:
+        _ticks.pop(key, None)
     _ticks[sym] = tick
     _ticks.move_to_end(sym)
     while len(_ticks) > _TICKS_MAX:
@@ -398,7 +426,15 @@ def _store_tick(
 store_tick = _store_tick
 
 
-def get_tick(symbol: str) -> Optional[Dict[str, Any]]:
+def get_tick(symbol: str, source: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if source:
+        src = str(source).strip().lower()
+        if src not in ("", "auto"):
+            for key in _lookup_keys(symbol):
+                tick = _SOURCE_TICKS.get(f"{src}|{key}")
+                if tick is not None:
+                    return dict(tick)
+            return None
     for key in _lookup_keys(symbol):
         tick = _ticks.get(key)
         if tick is not None:
@@ -406,8 +442,46 @@ def get_tick(symbol: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+# Sources that can be requested explicitly for charts/multi-chart panels.
+SOURCE_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "binance": ("binance",),
+    "bybit": ("bybit",),
+    "okx": ("okx",),
+    "twelvedata": ("twelvedata",),
+    "finnhub": ("finnhub",),
+    "keyless": ("goldapi", "cnbc"),
+    "tape": ("goldapi", "cnbc"),
+    "cnbc": ("cnbc",),
+    "goldapi": ("goldapi",),
+}
+
+
+def get_tick_for_source(symbol: str, source: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Latest tick for a requested source ('auto' = headline across venues).
+
+    Keyless requests pick the newest of gold-api (spot metals) and CNBC
+    (FX/indices/futures/stocks). Explicit venues return only their own tick so
+    a Binance panel and a Bybit panel never silently show each other's price.
+    """
+    src = str(source or "").strip().lower()
+    if src in ("", "auto"):
+        return get_tick(symbol)
+    names = SOURCE_ALIASES.get(src)
+    if not names:
+        return get_tick(symbol)
+    best: Optional[Dict[str, Any]] = None
+    for name in names:
+        tick = get_tick(symbol, name)
+        if tick is not None and (
+            best is None or int(tick.get("ts") or 0) > int(best.get("ts") or 0)
+        ):
+            best = tick
+    return best
+
+
 def clear_ticks() -> None:
     _ticks.clear()
+    _SOURCE_TICKS.clear()
 
 
 def tick_is_fresh(
@@ -429,6 +503,11 @@ def tick_is_fresh(
     if stamp > now + _TICK_FUTURE_SKEW:
         return False
     max_age = max(15, min(120, int(bar_seconds or 0)))
+    # OTC FX / spot-metal feeds (Twelve Data, gold-api, CNBC) legitimately
+    # update every 30-90s in quiet periods; keep overlaying their last tick
+    # for up to 3 minutes instead of flipping the chart to DELAYED on 1m bars.
+    if str((info or {}).get("asset_class") or "").strip().lower() == "forex":
+        max_age = max(max_age, 180)
     if now - stamp > max_age:
         return False
     return tick_market_open(info, now)
@@ -467,6 +546,20 @@ _FEED_STATE: Dict[str, Dict[str, Any]] = {
         "reconnects": 0,
         "provider": "binance",
         "failovers": 0,
+    },
+    "crypto_bybit": {
+        "connected": False,
+        "last_tick_at": None,
+        "last_error": None,
+        "reconnects": 0,
+        "provider": "bybit",
+    },
+    "crypto_okx": {
+        "connected": False,
+        "last_tick_at": None,
+        "last_error": None,
+        "reconnects": 0,
+        "provider": "okx",
     },
     "stocks": {
         "connected": False,
@@ -559,8 +652,13 @@ def note_interest(info_or_symbol: Any) -> Optional[str]:
     return None
 
 
+def _interest_bucket(feed: str) -> str:
+    """All crypto venue feeds share the same symbol interest set."""
+    return "crypto" if str(feed).startswith("crypto") else feed
+
+
 def _desired(feed: str) -> Tuple[str, ...]:
-    return tuple(sorted(_INTERESTS[feed].keys()))
+    return tuple(sorted(_INTERESTS[_interest_bucket(feed)].keys()))
 
 
 # --------------------------------------------------------------------------- #
@@ -854,7 +952,7 @@ async def _pump_feed(
                 if result:
                     state["last_tick_at"] = int(time.time())
                 recv_task = asyncio.create_task(ws.recv())
-            elif feed == "crypto" and time.time() - last_message_at > CRYPTO_STALE_SECONDS:
+            elif _interest_bucket(feed) == "crypto" and time.time() - last_message_at > CRYPTO_STALE_SECONDS:
                 # Connected but silent for over a minute: reconnect (and, after
                 # repeated silence, rotate to the next keyless venue).
                 raise TimeoutError(f"{feed} stream silent for >{int(CRYPTO_STALE_SECONDS)}s")
@@ -889,10 +987,13 @@ async def _run_feed(feed: str) -> None:
             if provider not in CRYPTO_PROVIDERS:
                 provider = CRYPTO_PROVIDERS[0]
             state["provider"] = provider
+        elif feed in ("crypto_bybit", "crypto_okx"):
+            provider = "bybit" if feed == "crypto_bybit" else "okx"
+            state["provider"] = provider
         ws: Any = None
         intentional = False
         try:
-            if feed == "crypto":
+            if feed in ("crypto", "crypto_bybit", "crypto_okx"):
                 if provider == "binance":
                     ws = await _open_ws(_binance_url(desired))
                     handler = _handle_binance_message
@@ -976,9 +1077,9 @@ async def start() -> bool:
     _RUNNING = True
     _FEED_TASKS = [
         asyncio.create_task(_run_feed(feed), name=f"live-feed-{feed}")
-        for feed in ("crypto", "stocks", "forex")
+        for feed in ("crypto", "crypto_bybit", "crypto_okx", "stocks", "forex")
     ]
-    logger.info("Live tick feeds started (crypto/stocks/forex)")
+    logger.info("Live tick feeds started (binance+bybit+okx crypto venues, stocks, forex)")
     return True
 
 
@@ -1019,6 +1120,24 @@ def status() -> Dict[str, Any]:
             entry["primary"] = CRYPTO_PROVIDERS[0]
             entry["fallbacks"] = [p for p in CRYPTO_PROVIDERS if p != provider]
             entry["failovers"] = int(state.get("failovers") or 0)
+            venues: Dict[str, Any] = {}
+            for venue, state_key in (
+                ("binance", "crypto"),
+                ("bybit", "crypto_bybit"),
+                ("okx", "crypto_okx"),
+            ):
+                st = _FEED_STATE.get(state_key) or {}
+                is_primary_state = state_key == "crypto"
+                connected = bool(st.get("connected")) and (provider == venue if is_primary_state else True)
+                if not is_primary_state and provider == venue and state.get("connected"):
+                    connected = True
+                venues[venue] = {
+                    "connected": connected,
+                    "last_tick_at": st.get("last_tick_at"),
+                    "last_error": st.get("last_error"),
+                    "reconnects": int(st.get("reconnects") or 0),
+                }
+            entry["venues"] = venues
         feeds[feed] = entry
     return {
         "enabled": enabled,

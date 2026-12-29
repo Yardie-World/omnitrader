@@ -128,6 +128,19 @@ CHART_INTERVALS: Dict[str, Dict[str, Any]] = {
 }
 DAILY_INTERVALS = ("1d", "1w", "1M")
 
+# Explicit live-source preference supported by chart panels (multi-chart split
+# view). "auto" keeps the default best-source behaviour; Binance/Bybit/OKX use
+# that venue's own stream + CCXT history; Twelve Data / Finnhub use their
+# vendor WebSockets; "keyless" uses the CNBC + gold-api tape.
+CHART_SOURCE_CHOICES = ("auto", "binance", "bybit", "okx", "twelvedata", "finnhub", "keyless")
+
+
+def _normalize_source_choice(source: Any) -> str:
+    src = str(source or "auto").strip().lower() or "auto"
+    if src not in CHART_SOURCE_CHOICES:
+        raise ValueError("Unsupported source. Use one of: " + ", ".join(CHART_SOURCE_CHOICES))
+    return src
+
 CATEGORY_LABELS: Dict[str, str] = {
     "stocks": "Stocks",
     "etf": "ETFs",
@@ -1620,7 +1633,7 @@ async def _fetch_yahoo_raw(
 
 
 async def _ccxt_chart(
-    symbol: str, interval: str, max_bars: int = 1000
+    symbol: str, interval: str, max_bars: int = 1000, prefer_exchange: Optional[str] = None
 ) -> Optional[List[Dict[str, Any]]]:
     global _LAST_CCXT_EXCHANGE
     if not settings.ENABLE_LIVE_DATA:
@@ -1636,7 +1649,13 @@ async def _ccxt_chart(
     tf = interval if interval in ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M") else "1d"
     target = max(1, min(int(max_bars or 1000), MAX_CHART_BARS))
     tf_ms = int(CHART_INTERVALS.get(interval, CHART_INTERVALS["1d"])["seconds"]) * 1000
-    for exchange_id, label in CCXT_EXCHANGES:
+    exchanges = list(CCXT_EXCHANGES)
+    if prefer_exchange:
+        wanted = str(prefer_exchange).strip().lower()
+        # Try the requested venue first; other exchanges remain as a fallback
+        # so a single venue outage still yields a chart.
+        exchanges.sort(key=lambda item: 0 if item[0] == wanted else 1)
+    for exchange_id, label in exchanges:
         try:  # pragma: no cover - network dependent
             ex = _get_ccxt_exchange(exchange_id)
             if ex is None:
@@ -2209,7 +2228,7 @@ async def _provider_chart(
 
 
 async def _fetch_series(
-    symbol: str, interval: str
+    symbol: str, interval: str, prefer_exchange: Optional[str] = None
 ) -> Tuple[Optional[List[Dict[str, Any]]], str, Dict[str, Any]]:
     """Resolve bars for a symbol/interval across the global feed chain.
 
@@ -2264,9 +2283,15 @@ async def _fetch_series(
     # Crypto: keyless CCXT first; if current, skip the vendor chain entirely.
     if info["asset_class"] == "crypto":
         try:
-            c_bars = await asyncio.wait_for(
-                _ccxt_chart(symbol, interval, max_bars=MAX_CHART_BARS), timeout=CCXT_TIMEOUT
-            )
+            if prefer_exchange:
+                c_bars = await asyncio.wait_for(
+                    _ccxt_chart(symbol, interval, max_bars=MAX_CHART_BARS, prefer_exchange=prefer_exchange),
+                    timeout=CCXT_TIMEOUT,
+                )
+            else:
+                c_bars = await asyncio.wait_for(
+                    _ccxt_chart(symbol, interval, max_bars=MAX_CHART_BARS), timeout=CCXT_TIMEOUT
+                )
         except asyncio.TimeoutError:
             c_bars = None
         if c_bars:
@@ -2749,6 +2774,7 @@ def _apply_live_tick(
     payload: Dict[str, Any],
     info: Dict[str, Any],
     now_ts: Optional[int] = None,
+    source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Overlay a fresh streaming tick onto a live chart payload (never mutates).
 
@@ -2770,7 +2796,7 @@ def _apply_live_tick(
         return payload
     bar_seconds = int(spec.get("seconds") or 86400)
     now = int(now_ts if now_ts is not None else time.time())
-    tick = live_feed.get_tick(info["symbol"])
+    tick = live_feed.get_tick_for_source(info["symbol"], source)
     if not live_feed.is_tick_usable(tick, info, bar_seconds, now):
         return payload
     try:
@@ -2913,9 +2939,12 @@ def _apply_live_tick(
         "tick_at": tick_ts,
         "tick_age_seconds": max(0, now - tick_ts),
         "age_seconds": max(0, now - tick_ts),
-        # A live tick refreshes the price/forming candle, but when the base
-        # series came from the stale last-good cache the chart stays DELAYED.
-        "delayed": bool(payload.get("stale")),
+        # A fresh streaming tick means the displayed price and forming candle
+        # are real-time: clear delayed/stale flags inherited from a lagging
+        # historical base (this used to keep XAUUSD/EURUSD showing DELAYED even
+        # while live ticks were arriving).
+        "delayed": False,
+        "stale": False,
         "market_closed": False,
     })
     return out
@@ -2925,6 +2954,7 @@ def _apply_tick_to_quote_row(
     row: Dict[str, Any],
     info: Dict[str, Any],
     now_ts: Optional[int] = None,
+    source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Overlay a fresh streaming tick onto a cached watchlist quote row."""
     if not isinstance(row, dict) or not row.get("live"):
@@ -2933,7 +2963,7 @@ def _apply_tick_to_quote_row(
         return row
     now = int(now_ts if now_ts is not None else time.time())
     sym = str(row.get("symbol") or info.get("symbol") or "")
-    tick = live_feed.get_tick(sym)
+    tick = live_feed.get_tick_for_source(sym, source)
     if not live_feed.is_tick_usable(tick, info, 86400, now):
         return row
     try:
@@ -2956,7 +2986,8 @@ def _apply_tick_to_quote_row(
         "change_pct": round((px - prev) / prev * 100.0, 4) if prev else 0.0,
         "source": tick_source,
         "live": True,
-        "delayed": bool(row.get("stale")),
+        "delayed": False,
+        "stale": False,
         "market_closed": False,
         "updated_at": tick_ts,
         "live_tick": True,
@@ -2973,20 +3004,27 @@ def _apply_tick_to_quote_row(
     return out
 
 
-async def _get_full_payload(symbol: str, interval: str) -> Dict[str, Any]:
+async def _get_full_payload(symbol: str, interval: str, source: str = "auto") -> Dict[str, Any]:
     symbol = validate_symbol(symbol)
     if interval not in CHART_INTERVALS:
         raise ValueError(f"Unsupported interval. Use one of: {', '.join(CHART_INTERVALS)}")
+    source_pref = _normalize_source_choice(source)
     spec = CHART_INTERVALS[interval]
     info = describe(symbol)
     live_feed.note_interest(info)
     _note_tape_interest(info)
-    key = f"ohlcv:{symbol}:{interval}"
+    # Keep the legacy cache key for the default source so existing seeded
+    # caches/tests stay valid; explicit sources get their own slot.
+    key = (
+        f"ohlcv:{symbol}:{interval}"
+        if source_pref == "auto"
+        else f"ohlcv:{symbol}:{interval}:{source_pref}"
+    )
     cached = _cache_get(key)
     if isinstance(cached, dict) and _is_futures_proxy_for_spot(info, cached.get("exchange")):
         cached = None  # discard pre-fix spot-metal cache built from futures
     if cached is not None:
-        return _apply_live_tick(cached, info)
+        return _apply_live_tick(cached, info, source=source_pref)
     # Single-flight: concurrent identical requests share one upstream fetch so a
     # chart burst (browser + dashboard + watchlist) cannot multiply vendor load.
     if len(_LOCKS) > 512:
@@ -2998,27 +3036,38 @@ async def _get_full_payload(symbol: str, interval: str) -> Dict[str, Any]:
         if isinstance(cached, dict) and _is_futures_proxy_for_spot(info, cached.get("exchange")):
             cached = None
         if cached is not None:
-            return _apply_live_tick(cached, info)
-        bars, source, meta = await _fetch_series(symbol, interval)
+            return _apply_live_tick(cached, info, source=source_pref)
+        prefer_exchange = (
+            source_pref
+            if info["asset_class"] == "crypto" and source_pref in ("binance", "bybit", "okx")
+            else None
+        )
+        if prefer_exchange:
+            bars, bars_source, meta = await _fetch_series(
+                symbol, interval, prefer_exchange=prefer_exchange
+            )
+        else:
+            bars, bars_source, meta = await _fetch_series(symbol, interval)
         last_good_age: Optional[int] = None
         good = _last_good_series(symbol, interval)
         if bars and good is not None and _prefer_last_good_series(good, bars):
-            bars, source, meta, last_good_age = good
-        elif bars and source in LIVE_SOURCES:
-            _remember_last_good(symbol, interval, bars, source, meta)
+            bars, bars_source, meta, last_good_age = good
+        elif bars and bars_source in LIVE_SOURCES:
+            _remember_last_good(symbol, interval, bars, bars_source, meta)
         elif not bars:
             # Prefer the last genuine upstream candles (brief rate-limit /
             # cooldown) over a made-up synthetic series. Only a cold symbol
             # with no real history ever reaches the simulator.
             if good is not None:
-                bars, source, meta, last_good_age = good
+                bars, bars_source, meta, last_good_age = good
             else:
                 bars = synthetic_chart_bars(
                     symbol, interval, SYNTH_BARS, base_price=_fallback_base_price(symbol)
                 )
-                source = "synthetic"
+                bars_source = "synthetic"
                 meta = {}
-        payload = _build_payload(info, interval, bars, source, meta)
+        payload = _build_payload(info, interval, bars, bars_source, meta)
+        payload["source_preference"] = source_pref
         if last_good_age is not None:
             payload["delayed"] = True
             payload["stale"] = True
@@ -3042,32 +3091,36 @@ async def _get_full_payload(symbol: str, interval: str) -> Dict[str, Any]:
             if payload.get("live_session_bar") or live_quote:
                 ttl = min(ttl, 20.0)
         _cache_set(key, payload, ttl)
-        return _apply_live_tick(payload, info)
+        return _apply_live_tick(payload, info, source=source_pref)
 
 
-async def get_chart_ohlcv(symbol: str, interval: str = "1d", limit: int = 500) -> Dict[str, Any]:
+async def get_chart_ohlcv(
+    symbol: str, interval: str = "1d", limit: int = 500, source: str = "auto"
+) -> Dict[str, Any]:
     symbol = validate_symbol(symbol)
     if interval not in CHART_INTERVALS:
         raise ValueError(f"Unsupported interval. Use one of: {', '.join(CHART_INTERVALS)}")
+    _normalize_source_choice(source)  # validate even when the cache hits
     limit = int(limit)
     if limit < 10 or limit > MAX_CHART_BARS:
         raise ValueError(f"limit must be between 10 and {MAX_CHART_BARS}")
-    payload = await _get_full_payload(symbol, interval)
+    payload = await _get_full_payload(symbol, interval, source=source)
     return {**payload, "bars": payload["bars"][-limit:]}
 
 
 # --------------------------------------------------------------------------- #
 # Quotes
 # --------------------------------------------------------------------------- #
-async def _fetch_quote(symbol: str) -> Optional[Dict[str, Any]]:
+async def _fetch_quote(symbol: str, source: str = "auto") -> Optional[Dict[str, Any]]:
     symbol = validate_symbol(symbol)
+    source_pref = _normalize_source_choice(source)
     info = describe(symbol)
     live_feed.note_interest(info)
     _note_tape_interest(info)
-    key = f"quote:{symbol}"
+    key = f"quote:{symbol}" if source_pref == "auto" else f"quote:{symbol}:{source_pref}"
     cached = _cache_get(key)
     if cached is not None:
-        return _apply_tick_to_quote_row(cached, info)
+        return _apply_tick_to_quote_row(cached, info, source=source_pref)
     # Single-flight: overlapping polls for the same symbol share one upstream
     # fetch instead of multiplying vendor calls and rate-limit pressure.
     if len(_LOCKS) > 512:
@@ -3077,7 +3130,12 @@ async def _fetch_quote(symbol: str) -> Optional[Dict[str, Any]]:
     async with lock:
         cached = _cache_get(key)
         if cached is not None:
-            return _apply_tick_to_quote_row(cached, info)
+            return _apply_tick_to_quote_row(cached, info, source=source_pref)
+        prefer_exchange = (
+            source_pref
+            if info["asset_class"] == "crypto" and source_pref in ("binance", "bybit", "okx")
+            else None
+        )
         # Crypto quotes try the keyless exchange feed (CCXT) first with a short
         # head start. A cold CCXT call loads exchange markets (~3s), so when it
         # has not answered quickly the keyed providers still race it and a
@@ -3085,10 +3143,16 @@ async def _fetch_quote(symbol: str) -> Optional[Dict[str, Any]]:
         ccxt_task: Optional[asyncio.Task] = None
         if info["asset_class"] == "crypto":
             async def _ccxt_quote_bars() -> Optional[Tuple[List[Dict[str, Any]], Optional[str]]]:
-                c_bars = await asyncio.wait_for(
-                    _ccxt_chart(symbol, "1d", max_bars=QUOTE_LOOKBACK_DAYS),
-                    timeout=QUOTE_CCXT_TIMEOUT,
-                )
+                if prefer_exchange:
+                    c_bars = await asyncio.wait_for(
+                        _ccxt_chart(symbol, "1d", max_bars=QUOTE_LOOKBACK_DAYS, prefer_exchange=prefer_exchange),
+                        timeout=QUOTE_CCXT_TIMEOUT,
+                    )
+                else:
+                    c_bars = await asyncio.wait_for(
+                        _ccxt_chart(symbol, "1d", max_bars=QUOTE_LOOKBACK_DAYS),
+                        timeout=QUOTE_CCXT_TIMEOUT,
+                    )
                 return (c_bars, _LAST_CCXT_EXCHANGE) if c_bars else None
 
             ccxt_task = asyncio.create_task(_ccxt_quote_bars())
@@ -3206,6 +3270,7 @@ async def _fetch_quote(symbol: str) -> Optional[Dict[str, Any]]:
             "spark": [round(float(b["close"]), 6) for b in bars[-22:]],
             "precision": payload["precision"],
             "currency": payload["currency"],
+            "source_preference": source_pref,
         }
         if not live:
             quote_ttl = 5.0
@@ -3219,10 +3284,10 @@ async def _fetch_quote(symbol: str) -> Optional[Dict[str, Any]]:
             # that charts need.
             quote_ttl = 45.0
         _cache_set(key, row, quote_ttl)
-        return _apply_tick_to_quote_row(row, info)
+        return _apply_tick_to_quote_row(row, info, source=source_pref)
 
 
-async def get_quotes(symbols: List[str]) -> List[Dict[str, Any]]:
+async def get_quotes(symbols: List[str], source: str = "auto") -> List[Dict[str, Any]]:
     clean: List[str] = []
     for raw in symbols:
         try:
@@ -3231,6 +3296,7 @@ async def get_quotes(symbols: List[str]) -> List[Dict[str, Any]]:
             continue
         if sym not in clean:
             clean.append(sym)
+    source_pref = _normalize_source_choice(source)
     clean = clean[:MAX_QUOTE_SYMBOLS]
     if not clean:
         return []
@@ -3239,7 +3305,7 @@ async def get_quotes(symbols: List[str]) -> List[Dict[str, Any]]:
     async def _one(sym: str) -> Optional[Dict[str, Any]]:
         async with sem:
             try:
-                return await _fetch_quote(sym)
+                return await _fetch_quote(sym, source=source_pref)
             except asyncio.CancelledError:
                 # Never let an internal cancellation escape into the batch:
                 # Starlette turns an endpoint CancelledError into an opaque

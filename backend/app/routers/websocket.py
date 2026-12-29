@@ -134,18 +134,34 @@ async def _poll_quotes_bounded(symbols: List[str]) -> Dict[str, object]:
     return {symbol: quote for symbol, quote in results if quote is not None}
 
 
-def _collect_ticks(symbols: List[str], last_sent: Dict[str, int]) -> List[Dict[str, Any]]:
-    """Fresh streaming ticks for subscribed symbols, only when newer than sent.
+WS_SOURCES = ("auto", "binance", "bybit", "okx", "twelvedata", "finnhub", "keyless")
 
-    Reads the process-local ``live_feed`` store (no network I/O) so the socket
-    loop can flush updates every ``WS_TICK_INTERVAL_SECONDS`` cheaply.
+
+def _collect_ticks(symbols: List[Any], last_sent: Dict[str, int]) -> List[Dict[str, Any]]:
+    """Fresh streaming ticks for subscribed (symbol, source) requests.
+
+    Each item may be a plain symbol string (source = ``auto``) or an object
+    ``{"symbol": ..., "source": ...}`` (multi-chart panels pin a venue). Reads
+    the process-local ``live_feed`` store (no network I/O) so the socket loop
+    can flush updates every ``WS_TICK_INTERVAL_SECONDS`` cheaply.
     """
     from app.services import live_feed
 
     now = int(time.time())
     out: List[Dict[str, Any]] = []
-    for sym in symbols[:MAX_WS_SYMBOLS]:
-        tick = live_feed.get_tick(sym)
+    for item in symbols[:MAX_WS_SYMBOLS]:
+        if isinstance(item, dict):
+            sym = str(item.get("symbol") or "").strip()
+            source = str(item.get("source") or "auto").strip().lower() or "auto"
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            sym = str(item[0] or "").strip()
+            source = str(item[1] or "auto").strip().lower() or "auto"
+        else:
+            sym = str(item or "").strip()
+            source = "auto"
+        if not sym:
+            continue
+        tick = live_feed.get_tick_for_source(sym, source)
         if not isinstance(tick, dict):
             continue
         try:
@@ -157,20 +173,22 @@ def _collect_ticks(symbols: List[str], last_sent: Dict[str, int]) -> List[Dict[s
             continue
         if now - ts > WS_TICK_MAX_AGE_SECONDS or ts > now + WS_TICK_FUTURE_SKEW_SECONDS:
             continue
-        if ts <= int(last_sent.get(sym) or 0):
+        sent_key = f"{source}|{sym}"
+        if ts <= int(last_sent.get(sent_key) or 0):
             continue
         payload: Dict[str, Any] = {
             "symbol": tick.get("symbol") or sym,
             "price": price,
             "ts": ts,
             "source": str(tick.get("source") or "live"),
+            "for_source": source,
         }
         for key in ("open", "high", "low", "volume", "change_pct"):
             value = tick.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
                 payload[key] = float(value)
         out.append(payload)
-        last_sent[sym] = ts
+        last_sent[sent_key] = ts
     return out
 
 
@@ -205,6 +223,7 @@ async def websocket_market(websocket: WebSocket):
         await websocket.close(code=1008, reason="Too many connections")
         return
     symbols: list[str] = []
+    subscriptions: List[Dict[str, str]] = []
     last_sent: Dict[str, int] = {}
     last_quote_poll = 0.0
     last_send_mono = time.monotonic()
@@ -217,7 +236,7 @@ async def websocket_market(websocket: WebSocket):
             except asyncio.TimeoutError:
                 now_mono = time.monotonic()
                 if symbols:
-                    ticks = _collect_ticks(symbols, last_sent)
+                    ticks = _collect_ticks(subscriptions or symbols, last_sent)
                     if ticks:
                         await websocket.send_text(
                             json.dumps({"type": "ticks", "ticks": ticks, "ts": _iso_now()})
@@ -262,24 +281,40 @@ async def websocket_market(websocket: WebSocket):
                     )
                     continue
                 cleaned: list[str] = []
+                requested: List[Dict[str, str]] = []
+                seen_pairs: set[tuple[str, str]] = set()
                 invalid: list[str] = []
                 for raw in raw_symbols:
-                    if not isinstance(raw, str):
-                        invalid.append(str(raw)[:20])
+                    if isinstance(raw, dict):
+                        raw_sym = raw.get("symbol")
+                        raw_src = raw.get("source") or "auto"
+                    else:
+                        raw_sym = raw
+                        raw_src = "auto"
+                    if not isinstance(raw_sym, str) or not raw_sym.strip():
+                        invalid.append(str(raw_sym)[:20])
+                        continue
+                    src_norm = str(raw_src).strip().lower() if isinstance(raw_src, str) else ""
+                    if src_norm not in WS_SOURCES:
+                        invalid.append(str(raw_src)[:20])
                         continue
                     try:
-                        sym = MarketDataService.validate_symbol(raw)
+                        sym = MarketDataService.validate_symbol(raw_sym)
                     except ValueError:
-                        invalid.append(raw[:20])
+                        invalid.append(raw_sym[:20])
                         continue
                     if sym not in cleaned:
                         cleaned.append(sym)
+                    if (sym, src_norm) not in seen_pairs:
+                        seen_pairs.add((sym, src_norm))
+                        requested.append({"symbol": sym, "source": src_norm})
                 if invalid:
                     await websocket.send_text(
                         json.dumps({"type": "error", "error": f"Invalid symbols: {', '.join(invalid[:5])}"})
                     )
                     continue
                 symbols = cleaned
+                subscriptions = requested
                 last_sent = {}
                 last_quote_poll = 0.0
                 # A WebSocket subscription is itself an interest: register the
@@ -297,7 +332,12 @@ async def websocket_market(websocket: WebSocket):
                             continue
                 except Exception:
                     pass
-                await websocket.send_text(json.dumps({"type": "subscribed", "symbols": symbols}))
+                reply: Dict[str, Any] = {"type": "subscribed", "symbols": symbols}
+                # Keep the legacy reply shape for plain symbol lists; only
+                # source-aware (object) subscriptions echo the pinned pairs.
+                if any(isinstance(raw, dict) for raw in raw_symbols):
+                    reply["subscriptions"] = requested
+                await websocket.send_text(json.dumps(reply))
             elif action == "ping":
                 await websocket.send_text(json.dumps({"type": "pong"}))
             elif action == "quote":

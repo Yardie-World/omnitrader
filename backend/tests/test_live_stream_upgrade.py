@@ -143,6 +143,22 @@ def test_ws_collect_ticks_dedupes_and_filters_stale_ticks():
     assert websocket_mod._collect_ticks(["BTC/USDT"], {}) == []
 
 
+def test_ws_collect_ticks_supports_source_pinned_subscriptions():
+    now = int(time.time())
+    live_feed.store_tick("BTC/USDT", 100.0, now, "binance")
+    live_feed.store_tick("BTC/USDT", 100.5, now - 1, "bybit")
+    sent = {}
+    auto = websocket_mod._collect_ticks(["BTC/USDT"], sent)
+    bybit = websocket_mod._collect_ticks([{"symbol": "BTC/USDT", "source": "bybit"}], sent)
+    assert len(auto) == 1 and auto[0]["source"] == "binance" and auto[0]["price"] == 100.0
+    assert auto[0]["for_source"] == "auto"
+    assert len(bybit) == 1 and bybit[0]["source"] == "bybit" and bybit[0]["price"] == 100.5
+    assert bybit[0]["for_source"] == "bybit"
+    # Deduped per (source, symbol) pair.
+    assert websocket_mod._collect_ticks([{"symbol": "BTC/USDT", "source": "bybit"}], sent) == []
+    assert websocket_mod._collect_ticks(["BTC/USDT"], sent) == []
+
+
 def test_ws_protocol_pushes_ticks_for_subscribed_symbol(client, monkeypatch):
     """End-to-end: subscribe over /ws/market and receive a pushed tick."""
     import contextlib

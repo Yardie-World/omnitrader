@@ -344,7 +344,7 @@ Watchlist → Details (blocked feeds show as `blocked`, not active).
 
 ```bash
 cd backend
-PYTHONPATH=. .venv/Scripts/python -m pytest        # 908 tests
+PYTHONPATH=. .venv/Scripts/python -m pytest        # 915 tests
 PYTHONPATH=. .venv/Scripts/python -m scripts.demo  # hybrid results + precision
 .venv/Scripts/python -m uvicorn app.main:app --reload --port 8000
 # http://localhost:8000/api/docs
