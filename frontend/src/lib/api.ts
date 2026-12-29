@@ -266,6 +266,8 @@ export const apiHelpers = {
   getChartScreener: (category: string, limit = 60) =>
     api.get('/chart/screener', { params: { category, limit } }),
   getChartSources: () => api.get('/chart/sources'),
+  getChartLiveStatus: () => api.get('/chart/live/status'),
+  getChartTapeStatus: () => api.get('/chart/tape/status'),
   getChartEdge: (symbol: string, interval: string, horizon = 5) =>
     api.get('/chart/edge', { params: { symbol, interval, horizon } }),
   runFactorResearch: (data: { symbol: string; start_date: string; end_date?: string; model?: string }) =>

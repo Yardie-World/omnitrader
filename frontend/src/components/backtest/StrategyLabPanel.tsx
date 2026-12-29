@@ -171,6 +171,176 @@ const STRATEGY_PRESETS: StrategyPreset[] = [
       ],
     },
   },
+  {
+    id: 'supertrend_adx',
+    label: 'Supertrend + ADX regime filter',
+    description:
+      'Follow the ATR Supertrend only when ADX confirms a real trend (ADX ≥ 20) and +DI/−DI agree. Exits when Supertrend flips or the trend dies.',
+    name: 'Supertrend + ADX trend',
+    allowShort: true,
+    longEntry: {
+      mode: 'all',
+      conditions: [
+        ['supertrend_dir', 'gt', 0],
+        ['adx_14', 'gte', 20],
+        ['plus_di_14', 'gt', 'minus_di_14'],
+      ],
+    },
+    longExit: {
+      mode: 'any',
+      conditions: [
+        ['supertrend_dir', 'lt', 0],
+        ['adx_14', 'lt', 15],
+      ],
+    },
+    shortEntry: {
+      mode: 'all',
+      conditions: [
+        ['supertrend_dir', 'lt', 0],
+        ['adx_14', 'gte', 20],
+        ['minus_di_14', 'gt', 'plus_di_14'],
+      ],
+    },
+    shortExit: {
+      mode: 'any',
+      conditions: [
+        ['supertrend_dir', 'gt', 0],
+        ['adx_14', 'lt', 15],
+      ],
+    },
+  },
+  {
+    id: 'turtle_donchian',
+    label: 'Turtle / Donchian breakout',
+    description:
+      'Classic channel breakout: enter when close clears the previous 20-bar high (or low for shorts); exit when close crosses back through the opposite prior 20-bar channel bound.',
+    name: 'Donchian / Turtle breakout',
+    allowShort: true,
+    longEntry: {
+      mode: 'all',
+      conditions: [['close', 'cross_above', 'donchian_upper_20_prev']],
+    },
+    longExit: {
+      mode: 'all',
+      conditions: [['close', 'cross_below', 'donchian_lower_20_prev']],
+    },
+    shortEntry: {
+      mode: 'all',
+      conditions: [['close', 'cross_below', 'donchian_lower_20_prev']],
+    },
+    shortExit: {
+      mode: 'all',
+      conditions: [['close', 'cross_above', 'donchian_upper_20_prev']],
+    },
+  },
+  {
+    id: 'connors_rsi2',
+    label: 'Connors RSI-2 pullback',
+    description:
+      'Buy short-term panic (RSI-2 < 10) only inside a 200-bar uptrend; exit on the first bounce above the 5-bar SMA or RSI-2 > 70. Long-only by design.',
+    name: 'Connors RSI-2 pullback',
+    allowShort: false,
+    longEntry: {
+      mode: 'all',
+      conditions: [
+        ['close', 'gt', 'sma_200'],
+        ['rsi_2', 'lt', 10],
+      ],
+    },
+    longExit: {
+      mode: 'any',
+      conditions: [
+        ['close', 'cross_above', 'sma_5'],
+        ['rsi_2', 'gt', 70],
+      ],
+    },
+  },
+  {
+    id: 'macd_trend_filter',
+    label: 'MACD crossover + 200-SMA filter',
+    description:
+      'Trade MACD signal crosses only in the direction of the 200-bar trend (longs above, shorts below) to cut range-bound whipsaws.',
+    name: 'MACD + 200-SMA trend filter',
+    allowShort: true,
+    longEntry: {
+      mode: 'all',
+      conditions: [
+        ['macd', 'cross_above', 'macd_signal'],
+        ['close', 'gt', 'sma_200'],
+      ],
+    },
+    longExit: {
+      mode: 'any',
+      conditions: [
+        ['macd', 'cross_below', 'macd_signal'],
+        ['close', 'cross_below', 'sma_200'],
+      ],
+    },
+    shortEntry: {
+      mode: 'all',
+      conditions: [
+        ['macd', 'cross_below', 'macd_signal'],
+        ['close', 'lt', 'sma_200'],
+      ],
+    },
+    shortExit: {
+      mode: 'any',
+      conditions: [
+        ['macd', 'cross_above', 'macd_signal'],
+        ['close', 'cross_above', 'sma_200'],
+      ],
+    },
+  },
+  {
+    id: 'keltner_breakout_lab',
+    label: 'Keltner channel breakout',
+    description:
+      'Enter on a close outside the Keltner channel (EMA-20 ± 2×ATR-10) in either direction and exit on the return to the EMA-20 midline.',
+    name: 'Keltner channel breakout',
+    allowShort: true,
+    longEntry: { mode: 'all', conditions: [['close', 'cross_above', 'keltner_upper_20']] },
+    longExit: { mode: 'all', conditions: [['close', 'cross_below', 'keltner_mid_20']] },
+    shortEntry: { mode: 'all', conditions: [['close', 'cross_below', 'keltner_lower_20']] },
+    shortExit: { mode: 'all', conditions: [['close', 'cross_above', 'keltner_mid_20']] },
+  },
+  {
+    id: 'ts_momentum_adx',
+    label: 'Time-series momentum + ADX',
+    description:
+      'Long when 60-bar momentum is positive, price is above the 200-bar SMA and ADX > 20; the mirror for shorts. Trend-following with a regime filter.',
+    name: 'Time-series momentum + ADX',
+    allowShort: true,
+    longEntry: {
+      mode: 'all',
+      conditions: [
+        ['mom_60', 'gt', 0],
+        ['close', 'gt', 'sma_200'],
+        ['adx_14', 'gt', 20],
+      ],
+    },
+    longExit: {
+      mode: 'any',
+      conditions: [
+        ['mom_60', 'lt', 0],
+        ['close', 'cross_below', 'sma_200'],
+      ],
+    },
+    shortEntry: {
+      mode: 'all',
+      conditions: [
+        ['mom_60', 'lt', 0],
+        ['close', 'lt', 'sma_200'],
+        ['adx_14', 'gt', 20],
+      ],
+    },
+    shortExit: {
+      mode: 'any',
+      conditions: [
+        ['mom_60', 'gt', 0],
+        ['close', 'cross_above', 'sma_200'],
+      ],
+    },
+  },
 ];
 
 function defaultRightIndicator(catalog: BacktestCatalog): string {

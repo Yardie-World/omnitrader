@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from app.services import analytics
-from app.services.features import compute_features
+from app.services.features import adx, atr, compute_features, macd, rsi, supertrend
 from app.services.signal_engine import DEFAULT_THRESHOLD, generate_series
 
 STRATEGY_CATALOG: Dict[str, str] = {
@@ -24,6 +24,13 @@ STRATEGY_CATALOG: Dict[str, str] = {
     "momentum": "20-day time-series momentum",
     "mean_reversion": "Bollinger z-score mean reversion",
     "breakout": "20-day range breakout",
+    "supertrend": "Supertrend trend-following (ATR trailing bands)",
+    "donchian": "Donchian / Turtle channel breakout (20/10)",
+    "rsi2": "Connors RSI-2 pullback in a long-term trend",
+    "macd_trend": "MACD crossover with 200-bar trend filter",
+    "adx_trend": "ADX/DMI trend-strength following",
+    "keltner_breakout": "Keltner channel breakout with EMA20 exit",
+    "trend_momentum": "Time-series momentum + 200-bar filter (vol-scaled)",
     "buy_hold": "Buy and hold benchmark",
 }
 
@@ -84,6 +91,128 @@ def _positions(feats: pd.DataFrame, strategy: str, params: Dict[str, Any], long_
         if pr is not None:
             pos[pr > upper] = 1.0
             pos[pr < lower] = -1.0
+    elif strategy == "supertrend":
+        period = max(2, min(int(params.get("atr_period", 10)), 100))
+        mult = max(0.5, min(float(params.get("multiplier", 3.0)), 10.0))
+        _, direction = supertrend(feats["high"], feats["low"], feats["close"], period, mult)
+        pos = direction
+    elif strategy == "donchian":
+        entry = max(2, min(int(params.get("entry", 20)), 250))
+        exit_n = max(2, min(int(params.get("exit", 10)), 250))
+        if exit_n > entry:
+            exit_n = entry
+        hi_entry = feats["high"].rolling(entry, min_periods=entry).max().shift(1).to_numpy(dtype=float)
+        lo_entry = feats["low"].rolling(entry, min_periods=entry).min().shift(1).to_numpy(dtype=float)
+        hi_exit = feats["high"].rolling(exit_n, min_periods=exit_n).max().shift(1).to_numpy(dtype=float)
+        lo_exit = feats["low"].rolling(exit_n, min_periods=exit_n).min().shift(1).to_numpy(dtype=float)
+        c = feats["close"].to_numpy(dtype=float)
+        out = np.zeros(len(feats), dtype=float)
+        state = 0.0
+        for i in range(len(feats)):
+            if state == 0.0:
+                if np.isfinite(hi_entry[i]) and c[i] > hi_entry[i]:
+                    state = 1.0
+                elif not long_only and np.isfinite(lo_entry[i]) and c[i] < lo_entry[i]:
+                    state = -1.0
+            elif state > 0.0:
+                if np.isfinite(lo_exit[i]) and c[i] < lo_exit[i]:
+                    state = -1.0 if (not long_only and np.isfinite(lo_entry[i]) and c[i] < lo_entry[i]) else 0.0
+            else:
+                if np.isfinite(hi_exit[i]) and c[i] > hi_exit[i]:
+                    state = 1.0 if (np.isfinite(hi_entry[i]) and c[i] > hi_entry[i]) else 0.0
+            out[i] = state
+        pos = pd.Series(out, index=feats.index)
+    elif strategy == "rsi2":
+        period = max(2, min(int(params.get("rsi_period", 2)), 14))
+        entry_l = max(1.0, min(float(params.get("entry", 10.0)), 45.0))
+        exit_l = max(55.0, min(float(params.get("exit", 70.0)), 95.0))
+        use_filter = bool(params.get("trend_filter", 1))
+        rsi_s = rsi(feats["close"], period).to_numpy(dtype=float)
+        c = feats["close"].to_numpy(dtype=float)
+        trend = feats["close"].rolling(200, min_periods=200).mean().to_numpy(dtype=float) if use_filter else np.full(len(feats), np.nan)
+        out = np.zeros(len(feats), dtype=float)
+        state = 0.0
+        for i in range(len(feats)):
+            r = rsi_s[i]
+            up = (not use_filter) or (np.isfinite(trend[i]) and c[i] > trend[i])
+            down = (not use_filter) or (np.isfinite(trend[i]) and c[i] < trend[i])
+            if state == 0.0:
+                if np.isfinite(r) and r < entry_l and up:
+                    state = 1.0
+                elif not long_only and np.isfinite(r) and r > 100.0 - entry_l and down:
+                    state = -1.0
+            elif state > 0.0:
+                if np.isfinite(r) and r > exit_l:
+                    state = 0.0
+            else:
+                if np.isfinite(r) and r < 100.0 - exit_l:
+                    state = 0.0
+            out[i] = state
+        pos = pd.Series(out, index=feats.index)
+    elif strategy == "macd_trend":
+        fast = max(2, min(int(params.get("fast", 12)), 100))
+        slow = max(3, min(int(params.get("slow", 26)), 200))
+        if fast >= slow:
+            slow = fast + 1
+        signal_n = max(2, min(int(params.get("signal", 9)), 50))
+        use_filter = bool(params.get("trend_filter", 1))
+        macd_line, signal_line, _ = macd(feats["close"], fast, slow, signal_n)
+        c = feats["close"]
+        pos = pd.Series(0.0, index=feats.index)
+        if use_filter:
+            sma200 = c.rolling(200, min_periods=200).mean()
+            pos[(macd_line > signal_line) & (c > sma200)] = 1.0
+            pos[(macd_line < signal_line) & (c < sma200)] = -1.0
+        else:
+            pos[macd_line > signal_line] = 1.0
+            pos[macd_line < signal_line] = -1.0
+    elif strategy == "adx_trend":
+        period = max(2, min(int(params.get("adx_period", 14)), 100))
+        threshold = max(5.0, min(float(params.get("adx_threshold", 20.0)), 60.0))
+        adx_s, plus_di, minus_di = adx(feats["high"], feats["low"], feats["close"], period)
+        pos = pd.Series(0.0, index=feats.index)
+        pos[(adx_s >= threshold) & (plus_di > minus_di)] = 1.0
+        pos[(adx_s >= threshold) & (minus_di > plus_di)] = -1.0
+    elif strategy == "keltner_breakout":
+        ema_p = max(2, min(int(params.get("ema_period", 20)), 200))
+        atr_p = max(2, min(int(params.get("atr_period", 10)), 100))
+        mult = max(0.5, min(float(params.get("multiplier", 2.0)), 6.0))
+        mid = feats["close"].ewm(span=ema_p, adjust=False, min_periods=ema_p).mean().to_numpy(dtype=float)
+        atr_s = atr(feats["high"], feats["low"], feats["close"], atr_p).to_numpy(dtype=float)
+        c = feats["close"].to_numpy(dtype=float)
+        out = np.zeros(len(feats), dtype=float)
+        state = 0.0
+        for i in range(len(feats)):
+            if not (np.isfinite(mid[i]) and np.isfinite(atr_s[i])):
+                out[i] = state
+                continue
+            upper = mid[i] + mult * atr_s[i]
+            lower = mid[i] - mult * atr_s[i]
+            if state == 0.0:
+                if c[i] > upper:
+                    state = 1.0
+                elif not long_only and c[i] < lower:
+                    state = -1.0
+            elif state > 0.0:
+                if c[i] < mid[i]:
+                    state = 0.0
+            else:
+                if c[i] > mid[i]:
+                    state = 0.0
+            out[i] = state
+        pos = pd.Series(out, index=feats.index)
+    elif strategy == "trend_momentum":
+        lookback = max(5, min(int(params.get("lookback", 60)), 250))
+        vol_target = max(0.02, min(float(params.get("vol_target", 0.15)), 0.60))
+        c = feats["close"]
+        mom = c.pct_change(lookback)
+        sma200 = c.rolling(200, min_periods=200).mean()
+        direction = pd.Series(0.0, index=feats.index)
+        direction[(mom > 0) & (c > sma200)] = 1.0
+        direction[(mom < 0) & (c < sma200)] = -1.0
+        realized = c.pct_change().rolling(20, min_periods=20).std() * np.sqrt(252)
+        scale = (vol_target / realized.clip(lower=0.05)).clip(lower=0.25, upper=1.0).fillna(0.0)
+        pos = direction * scale
     elif strategy in ("ml", "hybrid"):
         probs = _ml_probabilities(feats, params)
         ml_score = (probs * 2.0 - 1.0).reindex(feats.index).fillna(0.0)

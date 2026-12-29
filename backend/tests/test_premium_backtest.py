@@ -414,12 +414,20 @@ def test_catalog_lists_engine_and_optimizer_schema(client, auth):
     assert schema["fee_bps"]["min"] == 0.0 and schema["fee_bps"]["max"] == 200.0
     assert body["config_defaults"]["fixed_fraction_pct"] == 20.0
 
-    assert len(body["rules"]["indicators"]) == 33
+    indicator_keys = {i["key"] for i in body["rules"]["indicators"]}
+    assert len(indicator_keys) >= 60
+    assert {
+        "supertrend_dir", "adx_14", "rsi_2", "donchian_upper_20",
+        "keltner_upper_20", "vwap_20", "obv_ema_20", "stoch_k_14",
+    } <= indicator_keys
     assert {o["key"] for o in body["rules"]["operators"]} == {"gt", "gte", "lt", "lte", "cross_above", "cross_below"}
     assert body["rules"]["max_conditions"] == 24 and body["rules"]["max_depth"] == 4
 
     opt = body["optimizer"]
-    assert {"ensemble", "hybrid", "ml", "ma_cross", "momentum", "mean_reversion", "breakout"} <= {s["id"] for s in opt["strategies"]}
+    assert {
+        "ensemble", "hybrid", "ml", "ma_cross", "momentum", "mean_reversion", "breakout",
+        "supertrend", "donchian", "rsi2", "macd_trend", "adx_trend", "keltner_breakout", "trend_momentum",
+    } <= {s["id"] for s in opt["strategies"]}
     assert "rules" not in body["optimizer_strategies"]
     assert {o["id"] for o in opt["objectives"]} >= {"sharpe", "calmar", "total_return_pct"}
     assert opt["max_candidates"] == 36 and opt["default_is_fraction"] == 0.7

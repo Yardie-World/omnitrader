@@ -16,6 +16,7 @@ import BacktestResults from './BacktestResults';
 import StrategyLabPanel from './StrategyLabPanel';
 import OptimizerPanel from './OptimizerPanel';
 import FactorResearchPanel from './FactorResearchPanel';
+import StrategyPlaybook from './StrategyPlaybook';
 
 export default function BacktestPanel() {
   const [activeTab, setActiveTab] = useState('simulator');
@@ -132,6 +133,16 @@ export default function BacktestPanel() {
       id: 'optimizer',
       label: 'Optimizer',
       content: renderWithCatalog((data) => <OptimizerPanel catalog={data} />),
+    },
+    {
+      id: 'playbook',
+      label: 'Playbook',
+      content: (
+        <StrategyPlaybook
+          onOpenLab={() => setActiveTab('lab')}
+          onOpenOptimizer={() => setActiveTab('optimizer')}
+        />
+      ),
     },
     {
       id: 'factor',

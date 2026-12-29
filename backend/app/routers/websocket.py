@@ -1,8 +1,27 @@
+"""Authenticated market WebSocket.
+
+Pushes real-time ticks collected by ``app.services.live_feed`` (Binance /
+Bybit / OKX crypto, Finnhub US stocks, Twelve Data FX/metals, plus the
+keyless CNBC/gold-api tape) to subscribed clients within ~0.75s. Quotes are
+also refreshed through the REST pipeline every 15s as a safety net for
+instruments without a streaming source (indices, futures, etc.).
+
+Protocol (JSON):
+  client -> {"action": "subscribe", "symbols": ["BTC/USDT", "EURUSD"]}
+  client -> {"action": "quote", "symbol": "AAPL"}
+  client -> {"action": "ping"}
+  server -> {"type": "subscribed", "symbols": [...]}
+  server -> {"type": "ticks", "ticks": [{symbol, price, ts, source, change_pct, ...}], "ts": ...}
+  server -> {"type": "data", "quotes": {symbol: quote}, "ts": ...}
+  server -> {"type": "heartbeat", "ts": ...} | {"type": "error", "error": ...}
+"""
 import asyncio
 import json
 import logging
-from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+import math
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -19,6 +38,17 @@ MAX_WS_CONNECTIONS_PER_USER = 5
 WS_QUOTE_TIMEOUT_SECONDS = 4.0
 WS_POLL_TIMEOUT_SECONDS = 6.0
 WS_POLL_CONCURRENCY = 4
+# How often the socket wakes up to flush freshly-arrived streaming ticks.
+WS_TICK_INTERVAL_SECONDS = 0.75
+# REST quote refresh cadence for subscribed symbols without streaming ticks.
+WS_QUOTE_REFRESH_SECONDS = 15.0
+WS_HEARTBEAT_SECONDS = 5.0
+WS_TICK_MAX_AGE_SECONDS = 180
+WS_TICK_FUTURE_SKEW_SECONDS = 5
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 class ConnectionManager:
@@ -104,6 +134,46 @@ async def _poll_quotes_bounded(symbols: List[str]) -> Dict[str, object]:
     return {symbol: quote for symbol, quote in results if quote is not None}
 
 
+def _collect_ticks(symbols: List[str], last_sent: Dict[str, int]) -> List[Dict[str, Any]]:
+    """Fresh streaming ticks for subscribed symbols, only when newer than sent.
+
+    Reads the process-local ``live_feed`` store (no network I/O) so the socket
+    loop can flush updates every ``WS_TICK_INTERVAL_SECONDS`` cheaply.
+    """
+    from app.services import live_feed
+
+    now = int(time.time())
+    out: List[Dict[str, Any]] = []
+    for sym in symbols[:MAX_WS_SYMBOLS]:
+        tick = live_feed.get_tick(sym)
+        if not isinstance(tick, dict):
+            continue
+        try:
+            price = float(tick.get("price") or 0.0)
+            ts = int(tick.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(price) or price <= 0 or ts <= 0:
+            continue
+        if now - ts > WS_TICK_MAX_AGE_SECONDS or ts > now + WS_TICK_FUTURE_SKEW_SECONDS:
+            continue
+        if ts <= int(last_sent.get(sym) or 0):
+            continue
+        payload: Dict[str, Any] = {
+            "symbol": tick.get("symbol") or sym,
+            "price": price,
+            "ts": ts,
+            "source": str(tick.get("source") or "live"),
+        }
+        for key in ("open", "high", "low", "volume", "change_pct"):
+            value = tick.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+                payload[key] = float(value)
+        out.append(payload)
+        last_sent[sym] = ts
+    return out
+
+
 @router.websocket("/market")
 async def websocket_market(websocket: WebSocket):
     token = websocket.query_params.get("token")
@@ -135,17 +205,39 @@ async def websocket_market(websocket: WebSocket):
         await websocket.close(code=1008, reason="Too many connections")
         return
     symbols: list[str] = []
+    last_sent: Dict[str, int] = {}
+    last_quote_poll = 0.0
+    last_send_mono = time.monotonic()
     try:
         while True:
             try:
-                data = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+                data = await asyncio.wait_for(
+                    websocket.receive_text(), timeout=WS_TICK_INTERVAL_SECONDS
+                )
             except asyncio.TimeoutError:
-                # Push live quotes for subscribed symbols on each idle tick.
+                now_mono = time.monotonic()
                 if symbols:
-                    quotes = await _poll_quotes_bounded(symbols)
-                    await websocket.send_text(json.dumps({"type": "data", "quotes": quotes, "ts": datetime.utcnow().isoformat()}))
-                else:
-                    await websocket.send_text(json.dumps({"type": "heartbeat", "ts": datetime.utcnow().isoformat()}))
+                    ticks = _collect_ticks(symbols, last_sent)
+                    if ticks:
+                        await websocket.send_text(
+                            json.dumps({"type": "ticks", "ticks": ticks, "ts": _iso_now()})
+                        )
+                        last_send_mono = now_mono
+                    if now_mono - last_quote_poll >= WS_QUOTE_REFRESH_SECONDS:
+                        # Safety net for instruments with no streaming tick source
+                        # and a periodic authoritative quote refresh for the rest.
+                        last_quote_poll = now_mono
+                        quotes = await _poll_quotes_bounded(symbols)
+                        if quotes:
+                            await websocket.send_text(
+                                json.dumps({"type": "data", "quotes": quotes, "ts": _iso_now()})
+                            )
+                        last_send_mono = now_mono
+                elif now_mono - last_send_mono >= WS_HEARTBEAT_SECONDS:
+                    last_send_mono = now_mono
+                    await websocket.send_text(
+                        json.dumps({"type": "heartbeat", "ts": _iso_now()})
+                    )
                 continue
             try:
                 msg = json.loads(data)
@@ -188,6 +280,23 @@ async def websocket_market(websocket: WebSocket):
                     )
                     continue
                 symbols = cleaned
+                last_sent = {}
+                last_quote_poll = 0.0
+                # A WebSocket subscription is itself an interest: register the
+                # symbols with the streaming feeds (and keyless tape) so ticks
+                # start flowing even if no REST quote/chart request preceded it.
+                try:
+                    from app.services import chart_data, live_feed, realtime_tape
+
+                    for sym in symbols:
+                        try:
+                            info = chart_data.describe(sym)
+                            live_feed.note_interest(info)
+                            realtime_tape.note_interest(sym, info.get("asset_class"))
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
                 await websocket.send_text(json.dumps({"type": "subscribed", "symbols": symbols}))
             elif action == "ping":
                 await websocket.send_text(json.dumps({"type": "pong"}))

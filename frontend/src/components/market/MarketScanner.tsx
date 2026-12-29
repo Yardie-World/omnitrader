@@ -166,6 +166,25 @@ export default function MarketScanner({ assetClass }: MarketScannerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assetClass]);
 
+  // Keep the quote card live: silent refresh every 5s while the tab is visible
+  // (the backend overlays the latest streaming tick on top of its quote cache).
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      const target = symbol.trim().toUpperCase();
+      if (!SYMBOL_RE.test(target)) return;
+      api
+        .get(`${config.path}/${target}`)
+        .then((res) => {
+          setQuote(res.data);
+          setFetchedAt(new Date());
+          setError(null);
+        })
+        .catch(() => undefined);
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [symbol, config.path]);
+
   const price = num(quote?.price);
   const change = num(quote?.change);
   const pct = num(quote?.change_pct);

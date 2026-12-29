@@ -15,6 +15,13 @@ export interface Viewport {
   yToPrice: (y: number) => number | null;
 }
 
+export interface DrawingBarLike {
+  open?: number;
+  high?: number;
+  low?: number;
+  close: number;
+}
+
 export interface DrawOptions {
   draft?: boolean;
   selected?: boolean;
@@ -23,6 +30,8 @@ export interface DrawOptions {
   interval: ChartInterval;
   precision: number;
   palette?: ChartPalette;
+  /** Chart bars used by range-aware tools (order blocks, FVG, regression). */
+  bars?: DrawingBarLike[];
 }
 
 function parseHex(value: string): [number, number, number] | null {
@@ -54,12 +63,17 @@ export const DRAWING_TOOL_INFO: { tool: DrawingShape; label: string; hint: strin
   { tool: 'fib', label: 'Fib Retracement', hint: 'Click two points or drag from swing high to swing low (or vice versa)', group: 'fib' },
   { tool: 'fibext', label: 'Trend Fib Extension', hint: 'Click swing A, swing B, then the retracement C — levels project from C', group: 'fib' },
   { tool: 'fibchannel', label: 'Fib Channel', hint: 'Click two points or drag for the base line, then click a third point to set the width', group: 'fib' },
+  { tool: 'fibtime', label: 'Fib Time Zones', hint: 'Click two points or drag — vertical Fibonacci time lines project from the first point', group: 'fib' },
+  { tool: 'gann', label: 'Gann Fan', hint: 'Click the origin, then drag to set the 1×1 scale — Gann ratio rays project to the right', group: 'fib' },
   { tool: 'rect', label: 'Rectangle', hint: 'Click two corners or drag to draw a zone', group: 'shapes' },
   { tool: 'ellipse', label: 'Ellipse', hint: 'Click two corners or drag to draw an ellipse', group: 'shapes' },
   { tool: 'channel', label: 'Parallel Channel', hint: 'Click two points or drag for the base line, then click a third point to set the width', group: 'shapes' },
+  { tool: 'regchannel', label: 'Regression Channel', hint: 'Click two points or drag across a range — linear regression with ±1σ / ±2σ bands', group: 'shapes' },
   { tool: 'pitchfork', label: "Andrew's Pitchfork", hint: "Click or drag the handle, then the two reaction lows/highs", group: 'shapes' },
   { tool: 'brush', label: 'Brush', hint: 'Click and drag to draw freehand', group: 'shapes' },
   { tool: 'text', label: 'Text Note', hint: 'Click to place a text note (double-click to edit)', group: 'shapes' },
+  { tool: 'orderblock', label: 'Order Block', hint: 'Click two corners or drag to mark an order block zone (demand/supply from the range direction)', group: 'smart' },
+  { tool: 'fvg', label: 'Fair Value Gap', hint: 'Click two corners or drag to mark a fair-value-gap imbalance zone', group: 'smart' },
   { tool: 'longpos', label: 'Long Position', hint: 'Click entry, target, then stop — shows reward/risk', group: 'positions' },
   { tool: 'shortpos', label: 'Short Position', hint: 'Click entry, target, then stop — shows reward/risk', group: 'positions' },
   { tool: 'measure', label: 'Measure', hint: 'Click two points or drag to measure price change, % and bars', group: 'positions' },
@@ -67,8 +81,9 @@ export const DRAWING_TOOL_INFO: { tool: DrawingShape; label: string; hint: strin
 
 export const DRAWING_GROUPS: { id: string; label: string }[] = [
   { id: 'lines', label: 'Lines' },
-  { id: 'fib', label: 'Fibonacci' },
-  { id: 'shapes', label: 'Shapes & notes' },
+  { id: 'fib', label: 'Fibonacci & Gann' },
+  { id: 'shapes', label: 'Shapes & channels' },
+  { id: 'smart', label: 'Smart money zones' },
   { id: 'positions', label: 'Positions & measure' },
 ];
 
@@ -96,6 +111,117 @@ export function requiredPoints(type: DrawingShape): number {
     return 3;
   }
   return 2;
+}
+
+/** Gann fan ratios: price-per-time multiplier relative to the 1×1 anchor. */
+const GANN_RATIOS: { label: string; mult: number }[] = [
+  { label: '1×8', mult: 8 },
+  { label: '1×4', mult: 4 },
+  { label: '1×3', mult: 3 },
+  { label: '1×2', mult: 2 },
+  { label: '2×3', mult: 1.5 },
+  { label: '1×1', mult: 1 },
+  { label: '3×2', mult: 2 / 3 },
+  { label: '2×1', mult: 0.5 },
+  { label: '3×1', mult: 1 / 3 },
+  { label: '4×1', mult: 0.25 },
+  { label: '8×1', mult: 0.125 },
+];
+
+const FIB_TIME_SEQ = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
+
+function barIndexFor(vp: Viewport, offset: number, count: number): number | null {
+  if (!Number.isFinite(count) || count <= 0) return null;
+  const idx = Math.round(vp.lastLogical + offset);
+  if (!Number.isFinite(idx)) return null;
+  return Math.max(0, Math.min(count - 1, idx));
+}
+
+function barForOffset(
+  opts: DrawOptions, vp: Viewport, offset: number,
+): DrawingBarLike | null {
+  const bars = opts.bars;
+  if (!bars || bars.length === 0) return null;
+  const idx = barIndexFor(vp, offset, bars.length);
+  return idx == null ? null : bars[idx] ?? null;
+}
+
+function rectBox(a: Px, b: Px) {
+  return {
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    w: Math.abs(b.x - a.x),
+    h: Math.abs(b.y - a.y),
+  };
+}
+
+/** Dashed/tinted zone used by order blocks and fair-value gaps. */
+function drawZone(
+  ctx: CanvasRenderingContext2D,
+  vp: Viewport,
+  box: { x: number; y: number; w: number; h: number },
+  color: string,
+  label: string,
+  sub: string,
+  palette: ChartPalette,
+  fillAlpha = 0.14,
+) {
+  ctx.save();
+  ctx.globalAlpha = fillAlpha;
+  ctx.fillStyle = color;
+  ctx.fillRect(box.x, box.y, box.w, box.h);
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([6, 4]);
+  ctx.strokeRect(box.x, box.y, box.w, box.h);
+  ctx.restore();
+  // Left accent bar so the zone stays readable on light and dark canvases.
+  ctx.save();
+  ctx.globalAlpha = 0.8;
+  ctx.fillStyle = color;
+  ctx.fillRect(box.x, box.y, 3, box.h);
+  ctx.restore();
+  drawTag(ctx, vp, label, box.x + 6, box.y - 9, color, '#ffffff', 'left');
+  drawTag(ctx, vp, sub, box.x + 6, box.y + box.h + 9, palette.tagBg, color, 'left');
+}
+
+/** Linear regression over the bar range between two anchor offsets. */
+function regressionStats(bars: DrawingBarLike[], i0: number, i1: number) {
+  const a = Math.max(0, Math.min(i0, i1));
+  const b = Math.min(bars.length - 1, Math.max(i0, i1));
+  if (b - a < 2) return null;
+  const n = b - a + 1;
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = a; i <= b; i++) {
+    sumX += i;
+    sumY += bars[i].close;
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = a; i <= b; i++) {
+    const dx = i - meanX;
+    sxx += dx * dx;
+    sxy += dx * (bars[i].close - meanY);
+  }
+  if (sxx < 1e-9) return null;
+  const slope = sxy / sxx;
+  const intercept = meanY - slope * meanX;
+  let ssRes = 0;
+  let ssTot = 0;
+  for (let i = a; i <= b; i++) {
+    const fitted = intercept + slope * i;
+    const resid = bars[i].close - fitted;
+    ssRes += resid * resid;
+    ssTot += (bars[i].close - meanY) ** 2;
+  }
+  const sigma = Math.sqrt(ssRes / n);
+  const r2 = ssTot > 1e-12 ? Math.max(0, Math.min(1, 1 - ssRes / ssTot)) : 1;
+  return { a, b, slope, intercept, sigma, r2 };
 }
 
 interface Px {
@@ -465,6 +591,184 @@ export function drawDrawing(
       }
       break;
     }
+    case 'fibtime': {
+      if (p0 && p1 && drawing.points.length >= 2) {
+        const rawSpan = drawing.points[1].offset - drawing.points[0].offset;
+        const dir = rawSpan >= 0 ? 1 : -1;
+        const step = Math.max(1, Math.abs(rawSpan));
+        const xa = Math.min(p0.x, p1.x);
+        const xb = Math.max(p0.x, p1.x);
+        ctx.save();
+        ctx.globalAlpha = 0.08;
+        ctx.fillStyle = color;
+        ctx.fillRect(xa, 0, Math.max(1, xb - xa), vp.height);
+        ctx.restore();
+        ctx.save();
+        FIB_TIME_SEQ.forEach((f, i) => {
+          const x = vp.toX(vp.lastLogical + drawing.points[0].offset + dir * f * step);
+          if (x == null || !Number.isFinite(x) || x < -2 || x > vp.width + 2) return;
+          ctx.save();
+          ctx.globalAlpha = Math.max(0.3, 0.85 - i * 0.05);
+          ctx.lineWidth = f === 1 ? 1.4 : 1;
+          ctx.setLineDash(f === 1 ? [] : [4, 3]);
+          strokeLine(ctx, x, 0, x, vp.height);
+          ctx.restore();
+          drawTag(ctx, vp, `Fib ${f}`, x + 4, 10, palette.tagBg, color, 'left');
+        });
+        ctx.restore();
+        ctx.save();
+        ctx.globalAlpha = 0.7;
+        ctx.setLineDash([4, 4]);
+        strokeLine(ctx, p0.x, p0.y, p1.x, p1.y);
+        ctx.restore();
+      }
+      break;
+    }
+    case 'gann': {
+      if (p0 && p1) {
+        const baseDx = p1.x - p0.x;
+        const baseDy = p1.y - p0.y;
+        if (Math.abs(baseDx) < 1e-6 || Math.abs(baseDy) < 1e-6) {
+          strokeLine(ctx, p0.x, p0.y, p1.x, p1.y);
+        } else {
+          const baseSlope = baseDy / baseDx;
+          const right = Math.max(vp.width - 4, p0.x + 40);
+          ctx.save();
+          ctx.font = '600 10px Inter, system-ui, sans-serif';
+          for (const ratio of GANN_RATIOS) {
+            const slope = baseSlope * ratio.mult;
+            const yEnd = p0.y + slope * (right - p0.x);
+            ctx.save();
+            ctx.globalAlpha = ratio.mult === 1 ? 0.95 : 0.5;
+            ctx.lineWidth = ratio.mult === 1 ? 1.6 : 1;
+            ctx.setLineDash(ratio.mult === 1 ? [] : [4, 3]);
+            strokeLine(ctx, p0.x, p0.y, right, yEnd);
+            ctx.restore();
+            const labelX = Math.max(p0.x + 24, right - 34);
+            const labelY = Math.max(8, Math.min(vp.height - 8, p0.y + slope * (labelX - p0.x)));
+            ctx.save();
+            ctx.globalAlpha = ratio.mult === 1 ? 0.95 : 0.7;
+            ctx.fillStyle = color;
+            ctx.fillText(ratio.label, Math.min(vp.width - 26, labelX), labelY);
+            ctx.restore();
+          }
+          ctx.save();
+          ctx.setLineDash([]);
+          strokeLine(ctx, p0.x, p0.y, p1.x, p1.y);
+          ctx.restore();
+          drawTag(ctx, vp, 'Gann 1×1', p1.x + 4, p1.y, palette.tagBg, color, 'left');
+        }
+      }
+      break;
+    }
+    case 'regchannel': {
+      if (p0 && p1 && drawing.points.length >= 2) {
+        const bars = opts.bars;
+        const i0 = bars ? barIndexFor(vp, drawing.points[0].offset, bars.length) : null;
+        const i1 = bars ? barIndexFor(vp, drawing.points[1].offset, bars.length) : null;
+        const stats = bars && i0 != null && i1 != null ? regressionStats(bars, i0, i1) : null;
+        const xL = stats ? vp.toX(stats.a) : null;
+        const xR = stats ? vp.toX(stats.b) : null;
+        if (stats && xL != null && xR != null) {
+          const yAt = (idx: number, shift: number) => vp.toY(stats.intercept + stats.slope * idx + shift);
+          const cL = yAt(stats.a, 0);
+          const cR = yAt(stats.b, 0);
+          const p2L = yAt(stats.a, 2 * stats.sigma);
+          const p2R = yAt(stats.b, 2 * stats.sigma);
+          const m2L = yAt(stats.a, -2 * stats.sigma);
+          const m2R = yAt(stats.b, -2 * stats.sigma);
+          if (cL != null && cR != null && p2L != null && p2R != null && m2L != null && m2R != null) {
+            ctx.save();
+            ctx.globalAlpha = 0.09;
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.moveTo(xL, p2L);
+            ctx.lineTo(xR, p2R);
+            ctx.lineTo(xR, m2R);
+            ctx.lineTo(xL, m2L);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+            for (const [mult, dash, alpha] of [
+              [2, [6, 4], 0.45],
+              [1, [3, 3], 0.55],
+              [-1, [3, 3], 0.55],
+              [-2, [6, 4], 0.45],
+            ] as const) {
+              const yL = yAt(stats.a, mult * stats.sigma);
+              const yR = yAt(stats.b, mult * stats.sigma);
+              if (yL == null || yR == null) continue;
+              ctx.save();
+              ctx.globalAlpha = alpha;
+              ctx.setLineDash([...dash]);
+              strokeLine(ctx, xL, yL, xR, yR);
+              ctx.restore();
+            }
+            strokeLine(ctx, xL, cL, xR, cR);
+            drawTag(
+              ctx, vp, `Regression · R² ${stats.r2.toFixed(2)}`,
+              xL + 4, Math.min(cL, cR) - 12, palette.tagBg, color, 'left',
+            );
+            drawTag(
+              ctx, vp, `±2σ ${formatPrice(2 * stats.sigma, precision)}`,
+              xR - 4, p2R - 10, palette.tagBg, color, 'right',
+            );
+          }
+        } else {
+          const [x1, y1, x2, y2] = extendLine(p0, p1, true, true);
+          ctx.save();
+          ctx.globalAlpha = 0.75;
+          ctx.setLineDash([6, 4]);
+          strokeLine(ctx, x1, y1, x2, y2);
+          ctx.restore();
+          drawTag(ctx, vp, 'Regression (needs ≥3 bars)', p1.x + 4, p1.y, palette.tagBg, color, 'left');
+        }
+      }
+      break;
+    }
+    case 'orderblock': {
+      if (p0 && p1 && drawing.points[0]) {
+        const box = rectBox(p0, p1);
+        const anchorB = drawing.points[1] ?? (draft ? cursor : null);
+        const rightBar = anchorB ? barForOffset(opts, vp, anchorB.offset) : null;
+        const bull = rightBar
+          ? rightBar.close >= (rightBar.open ?? rightBar.close)
+          : anchorB
+            ? anchorB.price >= drawing.points[0].price
+            : true;
+        const zoneColor = bull ? upColor : downColor;
+        const pa = drawing.points[0].price;
+        const pb = anchorB ? anchorB.price : pa;
+        const hi = Math.max(pa, pb);
+        const lo = Math.min(pa, pb);
+        drawZone(
+          ctx, vp, box, zoneColor,
+          bull ? 'Bullish order block' : 'Bearish order block',
+          `${formatPrice(lo, precision)} – ${formatPrice(hi, precision)}`,
+          palette,
+        );
+      }
+      break;
+    }
+    case 'fvg': {
+      if (p0 && p1 && drawing.points[0]) {
+        const box = rectBox(p0, p1);
+        const anchorB = drawing.points[1] ?? (draft ? cursor : null);
+        const pa = drawing.points[0].price;
+        const pb = anchorB ? anchorB.price : pa;
+        const bull = pb >= pa;
+        const zoneColor = bull ? upColor : downColor;
+        const hi = Math.max(pa, pb);
+        const lo = Math.min(pa, pb);
+        drawZone(
+          ctx, vp, box, zoneColor,
+          bull ? 'Bullish fair value gap' : 'Bearish fair value gap',
+          `${formatPrice(lo, precision)} – ${formatPrice(hi, precision)}`,
+          palette, 0.1,
+        );
+      }
+      break;
+    }
     case 'longpos':
     case 'shortpos': {
       if (p0 && p1 && p2 && drawing.points.length >= 3) {
@@ -701,6 +1005,51 @@ export function hitTestDrawing(drawing: Drawing, mx: number, my: number, vp: Vie
         const y = vp.toY(basePrice + offset * lv);
         return y != null && Math.abs(my - y) <= tol;
       });
+    }
+    case 'fibtime': {
+      if (!p1) return Math.hypot(mx - p0.x, my - p0.y) <= tol;
+      const rawSpan = drawing.points[1].offset - drawing.points[0].offset;
+      const dir = rawSpan >= 0 ? 1 : -1;
+      const step = Math.max(1, Math.abs(rawSpan));
+      for (const f of FIB_TIME_SEQ) {
+        const x = vp.toX(vp.lastLogical + drawing.points[0].offset + dir * f * step);
+        if (x != null && Math.abs(mx - x) <= tol) return true;
+      }
+      const x1 = Math.min(p0.x, p1.x) - tol;
+      const x2 = Math.max(p0.x, p1.x) + tol;
+      return mx >= x1 && mx <= x2 && my >= 0 && my <= vp.height;
+    }
+    case 'gann': {
+      if (!p1) return Math.hypot(mx - p0.x, my - p0.y) <= tol;
+      const baseDx = p1.x - p0.x;
+      const baseDy = p1.y - p0.y;
+      if (Math.abs(baseDx) < 1e-6) return Math.abs(mx - p0.x) <= tol;
+      const baseSlope = baseDy / baseDx;
+      if (mx < p0.x - tol) return false;
+      return GANN_RATIOS.some((ratio) => {
+        const slope = baseSlope * ratio.mult;
+        // Distance from (mx, my) to the ray from p0 with this slope.
+        const dist = Math.abs(my - p0.y - slope * (mx - p0.x)) / Math.sqrt(1 + slope * slope);
+        return dist <= tol;
+      });
+    }
+    case 'regchannel': {
+      if (!p1) return Math.hypot(mx - p0.x, my - p0.y) <= tol;
+      const x1 = Math.min(p0.x, p1.x) - tol;
+      const x2 = Math.max(p0.x, p1.x) + tol;
+      const y1 = Math.min(p0.y, p1.y) - tol;
+      const y2 = Math.max(p0.y, p1.y) + tol;
+      if (mx >= x1 && mx <= x2 && my >= y1 && my <= y2) return true;
+      return distToSegment(mx, my, p0, p1) <= tol;
+    }
+    case 'orderblock':
+    case 'fvg': {
+      if (!p1) return Math.hypot(mx - p0.x, my - p0.y) <= tol;
+      const x1 = Math.min(p0.x, p1.x) - 3;
+      const x2 = Math.max(p0.x, p1.x) + 3;
+      const y1 = Math.min(p0.y, p1.y) - 3;
+      const y2 = Math.max(p0.y, p1.y) + 3;
+      return mx >= x1 && mx <= x2 && my >= y1 && my <= y2;
     }
     case 'longpos':
     case 'shortpos': {

@@ -1,4 +1,4 @@
-# OmniTrader AI — Integration Runbook
+﻿# OmniTrader AI — Integration Runbook
 
 Everything plugs in through **env vars** (`backend/app/config.py`) + a **code
 seam** (`backend/app/services/…`). You fill the keys; the adapter is already
@@ -334,7 +334,7 @@ Watchlist → Details (blocked feeds show as `blocked`, not active).
 - ✅ **Rate limiting** middleware (`RATE_LIMIT_ENABLED`, `RATE_LIMIT_PER_MINUTE`).
 - ✅ **RBAC**: `get_current_superuser` (model training is superuser-only).
 - ✅ **Persistent market-data cache** (`MARKET_DATA_DB_CACHE`, date-aware).
-- ✅ **WebSocket push**: subscribed symbols stream quotes every ~5s.
+- ✅ **WebSocket push**: subscribed symbols stream live ticks from Binance/Bybit/OKX, Finnhub, Twelve Data and the keyless CNBC/gold-api tape within ~0.75 s, with a 15 s REST quote safety net.
 - ✅ **Retrain + drift** Celery jobs (weekly/daily) with beat schedule.
 - ✅ **CI** (`.github/workflows/ci.yml`).
 
@@ -344,7 +344,7 @@ Watchlist → Details (blocked feeds show as `blocked`, not active).
 
 ```bash
 cd backend
-PYTHONPATH=. .venv/Scripts/python -m pytest        # 256 tests
+PYTHONPATH=. .venv/Scripts/python -m pytest        # 908 tests
 PYTHONPATH=. .venv/Scripts/python -m scripts.demo  # hybrid results + precision
 .venv/Scripts/python -m uvicorn app.main:app --reload --port 8000
 # http://localhost:8000/api/docs

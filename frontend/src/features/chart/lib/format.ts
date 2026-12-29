@@ -160,6 +160,10 @@ export const SOURCE_LABELS: Record<string, string> = {
   alphavantage: 'Alpha Vantage',
   finnhub: 'Finnhub',
   binance: 'Binance spot exchange (public WebSocket)',
+  bybit: 'Bybit public exchange feed (fallback)',
+  okx: 'OKX public exchange feed (fallback)',
+  cnbc: 'CNBC quote cache (keyless)',
+  goldapi: 'gold-api.com spot metals (keyless)',
   openbb: 'OpenBB Platform',
   synthetic: 'Deterministic simulator',
 };

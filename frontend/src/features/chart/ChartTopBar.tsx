@@ -41,6 +41,8 @@ interface Props {
   refreshing: boolean;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
+  /** True while the /ws/market real-time stream is connected. */
+  streamConnected?: boolean;
 }
 
 const btnBase =
@@ -64,6 +66,7 @@ export default function ChartTopBar({
   refreshing,
   isFullscreen,
   onToggleFullscreen,
+  streamConnected = false,
 }: Props) {
   const quote = payload?.quote;
   const up = (quote?.change ?? 0) >= 0;
@@ -239,6 +242,22 @@ export default function ChartTopBar({
                 live tick · {dataSource} · {timeAgoFromSeconds(dataAge)}
               </span>
             )}
+            <span
+              className="hidden items-center gap-1 whitespace-nowrap text-[10px] font-medium lg:inline-flex"
+              style={{ color: streamConnected ? TV.up : TV.textDim }}
+              title={
+                streamConnected
+                  ? 'Real-time /ws/market stream connected (Binance/Bybit/OKX crypto, Finnhub stocks, Twelve Data FX/metals, keyless CNBC/gold-api tape)'
+                  : 'Real-time stream reconnecting — prices still refresh via REST polling'
+              }
+              data-testid="stream-indicator"
+            >
+              <span
+                className="inline-block h-1.5 w-1.5 rounded-full"
+                style={{ background: streamConnected ? TV.up : TV.textDim }}
+              />
+              {streamConnected ? 'stream live' : 'polling'}
+            </span>
             {payload.market_closed && (
               <span
                 className="hidden rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wider sm:inline"

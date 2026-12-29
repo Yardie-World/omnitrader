@@ -447,6 +447,11 @@ def is_tick_usable(
 # WebSocket interest tracking (LRU bounded per feed)
 # --------------------------------------------------------------------------- #
 _FEED_CAPS = {"crypto": 60, "stocks": 50, "forex": 12}
+# Crypto: Binance public WebSocket is primary (keyless, deepest ticker stream).
+# If it is geo-blocked/unreachable or goes silent, rotate to these keyless
+# venues automatically so charts keep streaming.
+CRYPTO_PROVIDERS = ("binance", "bybit", "okx")
+CRYPTO_STALE_SECONDS = 75.0
 _INTERESTS: Dict[str, "OrderedDict[str, bool]"] = {
     "crypto": OrderedDict(),
     "stocks": OrderedDict(),
@@ -455,13 +460,30 @@ _INTERESTS: Dict[str, "OrderedDict[str, bool]"] = {
 _FEED_TASKS: List[asyncio.Task] = []
 _RUNNING = False
 _FEED_STATE: Dict[str, Dict[str, Any]] = {
-    name: {
+    "crypto": {
         "connected": False,
         "last_tick_at": None,
         "last_error": None,
         "reconnects": 0,
-    }
-    for name in ("crypto", "stocks", "forex")
+        "provider": "binance",
+        "failovers": 0,
+    },
+    "stocks": {
+        "connected": False,
+        "last_tick_at": None,
+        "last_error": None,
+        "reconnects": 0,
+        "provider": "finnhub",
+        "failovers": 0,
+    },
+    "forex": {
+        "connected": False,
+        "last_tick_at": None,
+        "last_error": None,
+        "reconnects": 0,
+        "provider": "twelvedata",
+        "failovers": 0,
+    },
 }
 
 
@@ -626,6 +648,93 @@ def _handle_twelvedata_message(message: Any) -> Optional[Dict[str, Any]]:
     return _store_tick(sym, payload.get("price"), stamp, "twelvedata")
 
 
+def _handle_bybit_message(message: Any) -> List[Dict[str, Any]]:
+    """Bybit v5 public ticker push -> live_feed tick store (keyless fallback)."""
+    payload = _load_json(message)
+    if not isinstance(payload, dict):
+        return []
+    topic = str(payload.get("topic") or "")
+    if not topic.startswith("tickers."):
+        return []
+    data = payload.get("data")
+    rows = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+    stamp_raw = payload.get("ts")
+    out: List[Dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        raw_sym = item.get("symbol") or topic.split(".", 1)[1]
+        symbol = _crypto_pair_to_symbol(raw_sym)
+        if not symbol:
+            continue
+        price = item.get("lastPrice") or item.get("markPrice")
+        if price in (None, ""):
+            continue
+        extra: Dict[str, Any] = {}
+        # Spot tickers expose prevPrice24h/price24hPcnt; derivatives expose
+        # highPrice24h/lowPrice24h and volume24h too.
+        for src, dst in (
+            ("prevPrice24h", "open"),
+            ("highPrice24h", "high"),
+            ("lowPrice24h", "low"),
+            ("volume24h", "volume"),
+        ):
+            if item.get(src) not in (None, ""):
+                extra[dst] = item.get(src)
+        pct = item.get("price24hPcnt")
+        if pct not in (None, ""):
+            try:
+                extra["change_pct"] = float(pct) * 100.0
+            except (TypeError, ValueError):
+                pass
+        tick = _store_tick(symbol, price, item.get("ts") or stamp_raw, "bybit", **extra)
+        if tick is not None:
+            out.append(tick)
+    return out
+
+
+def _handle_okx_message(message: Any) -> List[Dict[str, Any]]:
+    """OKX v5 public ticker push -> live_feed tick store (keyless fallback)."""
+    payload = _load_json(message)
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    rows = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+    stamp_raw = payload.get("ts")
+    out: List[Dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        raw_sym = item.get("instId")
+        if not raw_sym:
+            continue
+        symbol = _crypto_pair_to_symbol(raw_sym)
+        if not symbol:
+            continue
+        price = item.get("last")
+        if price in (None, ""):
+            continue
+        extra: Dict[str, Any] = {}
+        for src, dst in (
+            ("open24h", "open"),
+            ("high24h", "high"),
+            ("low24h", "low"),
+            ("vol24h", "volume"),
+        ):
+            if item.get(src) not in (None, ""):
+                extra[dst] = item.get(src)
+        open_px = item.get("open24h")
+        try:
+            if open_px not in (None, "") and float(open_px) > 0 and price not in (None, ""):
+                extra["change_pct"] = (float(price) / float(open_px) - 1.0) * 100.0
+        except (TypeError, ValueError):
+            pass
+        tick = _store_tick(symbol, price, item.get("ts") or stamp_raw, "okx", **extra)
+        if tick is not None:
+            out.append(tick)
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # WebSocket feed loops
 # --------------------------------------------------------------------------- #
@@ -665,6 +774,26 @@ def _finnhub_url(token: Optional[str] = None) -> str:
 def _twelvedata_url(token: Optional[str] = None) -> str:
     key = token if token is not None else _static_ws_key("TWELVEDATA_API_KEY")
     return f"wss://ws.twelvedata.com/v1/quotes/price?apikey={key}"
+
+
+def _bybit_url() -> str:
+    # Keyless public spot ticker stream (Bybit v5).
+    return "wss://stream.bybit.com/v5/public/spot"
+
+
+def _bybit_subscribe(desired: Tuple[str, ...]) -> str:
+    args = [f"tickers.{str(s).replace('/', '').upper()}" for s in desired if s]
+    return json.dumps({"op": "subscribe", "args": args})
+
+
+def _okx_url() -> str:
+    # Keyless public ticker channel (OKX v5).
+    return "wss://ws.okx.com:8443/ws/v5/public"
+
+
+def _okx_subscribe(desired: Tuple[str, ...]) -> str:
+    args = [{"channel": "tickers", "instId": str(s).replace("/", "-").upper()} for s in desired if s]
+    return json.dumps({"op": "subscribe", "args": args})
 
 
 def _ws_failure_status(exc: BaseException) -> Optional[int]:
@@ -712,6 +841,7 @@ async def _pump_feed(
     """
     state = _FEED_STATE[feed]
     recv_task: Optional[asyncio.Task] = asyncio.create_task(ws.recv())
+    last_message_at = time.time()
     try:
         while _RUNNING:
             done, _ = await asyncio.wait({recv_task}, timeout=2.0)
@@ -719,10 +849,15 @@ async def _pump_feed(
                 return True
             if recv_task in done:
                 message = recv_task.result()
+                last_message_at = time.time()
                 result = handler(message)
                 if result:
                     state["last_tick_at"] = int(time.time())
                 recv_task = asyncio.create_task(ws.recv())
+            elif feed == "crypto" and time.time() - last_message_at > CRYPTO_STALE_SECONDS:
+                # Connected but silent for over a minute: reconnect (and, after
+                # repeated silence, rotate to the next keyless venue).
+                raise TimeoutError(f"{feed} stream silent for >{int(CRYPTO_STALE_SECONDS)}s")
         return False
     finally:
         if not recv_task.done():
@@ -749,12 +884,26 @@ async def _run_feed(feed: str) -> None:
                 state["connected"] = False
                 await asyncio.sleep(2.0)
                 continue
+        provider = str(state.get("provider") or "")
+        if feed == "crypto":
+            if provider not in CRYPTO_PROVIDERS:
+                provider = CRYPTO_PROVIDERS[0]
+            state["provider"] = provider
         ws: Any = None
         intentional = False
         try:
             if feed == "crypto":
-                ws = await _open_ws(_binance_url(desired))
-                handler = _handle_binance_message
+                if provider == "binance":
+                    ws = await _open_ws(_binance_url(desired))
+                    handler = _handle_binance_message
+                elif provider == "bybit":
+                    ws = await _open_ws(_bybit_url())
+                    await ws.send(_bybit_subscribe(desired))
+                    handler = _handle_bybit_message
+                else:
+                    ws = await _open_ws(_okx_url())
+                    await ws.send(_okx_subscribe(desired))
+                    handler = _handle_okx_message
             elif feed == "stocks":
                 ws = await _open_ws(_finnhub_url(key))
                 for sym in desired:
@@ -784,7 +933,19 @@ async def _run_feed(feed: str) -> None:
         except Exception as exc:  # noqa: BLE001 - never log URLs/tokens
             state["connected"] = False
             state["last_error"] = type(exc).__name__
-            if key and feed in ("stocks", "forex"):
+            if feed == "crypto":
+                # Rotate to the next keyless venue when a provider fails to
+                # connect or goes silent (e.g. geo-blocked Binance endpoint).
+                idx = CRYPTO_PROVIDERS.index(provider) if provider in CRYPTO_PROVIDERS else 0
+                next_provider = CRYPTO_PROVIDERS[(idx + 1) % len(CRYPTO_PROVIDERS)]
+                if not intentional:
+                    state["provider"] = next_provider
+                    state["failovers"] = int(state.get("failovers") or 0) + 1
+                logger.debug(
+                    "Crypto feed %s failed (%s); next provider %s",
+                    provider, type(exc).__name__, next_provider,
+                )
+            elif key and feed in ("stocks", "forex"):
                 handshake_status = _ws_failure_status(exc)
                 if handshake_status is not None:
                     key_pool.note_failure(
@@ -842,8 +1003,9 @@ def status() -> Dict[str, Any]:
     for feed, label in (("crypto", "binance"), ("stocks", "finnhub"), ("forex", "twelvedata")):
         state = _FEED_STATE.get(feed) or {}
         key_env = key_envs.get(feed)
-        feeds[feed] = {
-            "provider": label,
+        provider = str(state.get("provider") or label)
+        entry: Dict[str, Any] = {
+            "provider": provider,
             "connected": bool(state.get("connected")),
             "interests": len(_INTERESTS.get(feed) or {}),
             "cap": _FEED_CAPS[feed],
@@ -853,6 +1015,11 @@ def status() -> Dict[str, Any]:
             "last_error": state.get("last_error"),
             "reconnects": int(state.get("reconnects") or 0),
         }
+        if feed == "crypto":
+            entry["primary"] = CRYPTO_PROVIDERS[0]
+            entry["fallbacks"] = [p for p in CRYPTO_PROVIDERS if p != provider]
+            entry["failovers"] = int(state.get("failovers") or 0)
+        feeds[feed] = entry
     return {
         "enabled": enabled,
         "running": bool(_RUNNING and any(not t.done() for t in _FEED_TASKS)),

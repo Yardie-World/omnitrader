@@ -52,8 +52,10 @@ import {
   makeIndicatorInstance,
 } from './lib/indicators';
 import { TOOL_HINT } from './drawing';
+import { applyTickToPayload, applyTickToWatchQuote } from './lib/liveStream';
 import { apiHelpers } from '../../lib/api';
 import { useAuthStore } from '../../stores/authStore';
+import { useMarketStream, type LiveTick } from '../../hooks/useMarketStream';
 
 const Chart3DView = lazy(() => import('./Chart3DView'));
 
@@ -66,13 +68,15 @@ const DEFAULT_WATCHLIST = [
 ];
 const MAX_WATCHLIST = 40;
 const CHART_TYPES: ChartType[] = ['candles', 'bars', 'line', 'area'];
-const POLL_MS = 3000;
-// Chart refresh: intraday charts poll fast so the live tick overlay and
-// forming candle stay current; daily+ charts poll less often but still stay
-// well inside the backend's short session-aware cache TTLs.
-const POLL_INTRADAY_MS = 2500;
-const POLL_DAILY_MS = 6000;
+// Real-time prices and the forming candle arrive over /ws/market (Binance /
+// Bybit / OKX, Finnhub, Twelve Data, CNBC/gold-api). REST polling is now only
+// the reconciliation/backfill path, so it can be gentler on the providers.
+const POLL_MS = 8000;
+const POLL_INTRADAY_MS = 6000;
+const POLL_DAILY_MS = 15000;
 const ALERT_POLL_MS = 15000;
+// Max repaint rate for WebSocket ticks merged into the full chart payload.
+const TICK_APPLY_MS = 400;
 
 interface SavedState {
   symbol?: string;
@@ -425,6 +429,62 @@ export default function ChartWorkspace() {
       window.removeEventListener('online', refreshNow);
     };
   }, [symbol, interval, watchlist, fetchSeries, fetchQuotes]);
+
+  // ------------------------------------------------------------------ //
+  // Real-time WebSocket stream (/ws/market)
+  // ------------------------------------------------------------------ //
+  const symbolRef = useRef(symbol);
+  symbolRef.current = symbol;
+  const pendingTickRef = useRef<LiveTick | null>(null);
+  const tickTimerRef = useRef<number | null>(null);
+  const lastTickApplyRef = useRef(0);
+
+  const streamSymbols = useMemo(() => {
+    const list = [symbol, ...watchlist].filter(Boolean);
+    return Array.from(new Set(list)).slice(0, 20);
+  }, [symbol, watchlist]);
+
+  const applyLiveTick = useCallback((tick: LiveTick) => {
+    // Watchlist rows update immediately on every tick (cheap state update).
+    setQuotes((prev) => {
+      const row = prev[tick.symbol];
+      if (!row) return prev;
+      return { ...prev, [tick.symbol]: applyTickToWatchQuote(row, tick) };
+    });
+    if (tick.symbol !== symbolRef.current) return;
+    // The chart payload (bars + indicators) is heavier: coalesce ticks so the
+    // forming candle still feels live (~2.5 repaints/sec) without thrashing.
+    pendingTickRef.current = tick;
+    const flush = () => {
+      tickTimerRef.current = null;
+      const latest = pendingTickRef.current;
+      pendingTickRef.current = null;
+      if (!latest) return;
+      lastTickApplyRef.current = Date.now();
+      setPayload((prev) => (prev && prev.symbol === latest.symbol ? applyTickToPayload(prev, latest) : prev));
+    };
+    const wait = TICK_APPLY_MS - (Date.now() - lastTickApplyRef.current);
+    if (wait <= 0) flush();
+    else if (tickTimerRef.current == null) tickTimerRef.current = window.setTimeout(flush, wait);
+  }, []);
+
+  const { connected: streamConnected } = useMarketStream(streamSymbols, applyLiveTick);
+
+  // Switching symbol discards any queued tick for the previous instrument.
+  useEffect(() => {
+    pendingTickRef.current = null;
+    if (tickTimerRef.current != null) {
+      window.clearTimeout(tickTimerRef.current);
+      tickTimerRef.current = null;
+    }
+  }, [symbol]);
+
+  useEffect(
+    () => () => {
+      if (tickTimerRef.current != null) window.clearTimeout(tickTimerRef.current);
+    },
+    [],
+  );
 
   const addToWatchlist = useCallback((raw: string): boolean => {
     const norm = normalizeSymbolInput(raw);
@@ -890,6 +950,7 @@ export default function ChartWorkspace() {
         refreshing={refreshing}
         isFullscreen={isFullscreen}
         onToggleFullscreen={toggleFullscreen}
+        streamConnected={streamConnected}
       />
 
       <div className="flex min-h-0 flex-1">

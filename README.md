@@ -1,6 +1,8 @@
-# OmniTrader AI
+﻿# OmniTrader AI
 
-**A unified, self-contained AI trading terminal** — multi-sleeve signal engine,
+**A unified, self-contained AI trading terminal** — real-time multi-venue market
+data (Binance with Bybit/OKX failover, Finnhub, Twelve Data, keyless FX/metals
+tape), an evidence-based strategy library, a multi-sleeve signal engine,
 event-driven backtesting with Strategy Lab, walk-forward, untouched-holdout
 optimization and robustness analytics, a multi-agent registry, and a paper-first
 execution desk (advanced order types, TWAP/VWAP algos, transaction-cost
@@ -29,6 +31,19 @@ React.
 > happened — not forecasts. Nothing here guarantees profit or is investment
 > advice. Past performance does not predict future results.
 
+> 📡 **Real-time data, including forex & metals — and what is free.** Crypto
+> ticks stream keyless from **Binance** (with automatic **Bybit** and **OKX**
+> failover), so crypto real-time data costs nothing beyond hosting. **XAUUSD,
+> XAGUSD, EURUSD, GBPUSD, USDJPY, indices and other FX/metals are supported**:
+> live ticks arrive from Twelve Data's WebSocket when a free key is configured,
+> with a **keyless fallback tape** (CNBC quote cache for FX/indices/futures and
+> gold-api.com for spot metals) so charts keep updating without any paid key.
+> US stock trades stream from Finnhub when keyed and otherwise fall back to the
+> keyless tape. Depth data requires the keyed vendor/broker path. Forex/spot
+> metals are OTC (no central order book) and free feeds can lag or differ
+> slightly between providers — the UI badges every series with its true source
+> and freshness.
+
 ---
 
 ## Honest performance note
@@ -53,8 +68,10 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
 
 ### Backend (FastAPI · SQLAlchemy async · Alembic)
 - **Quant core** (`app/services/`)
-  - `features.py` — 30+ causal technical features (RSI, MACD, ATR, Bollinger,
-    momentum, volatility, z-score, trend slopes, volume, range position…).
+  - `features.py` — 65+ causal technical features (RSI 14/2, MACD, ATR,
+    Bollinger, ADX/DMI, Stochastic, Williams %R, CCI, MFI, OBV, rolling VWAP,
+    Donchian channels, Keltner channels, Supertrend, Ichimoku, EMA 20/50/12/26,
+    momentum, volatility, z-score, trend slopes, volume ratio, range position…).
   - `signal_engine.py` — 4-sleeve ensemble (trend · momentum · mean-reversion ·
     volume) → score, calibrated confidence, action, volatility-scaled position.
   - `ml_model.py` — dependency-free logistic-regression meta-model trained on
@@ -62,7 +79,11 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
     reports AUC, out-of-sample accuracy and **precision-by-confidence**.
   - `backtest_engine.py` — vectorized backtester with commission + slippage and
     **anchored walk-forward** with out-of-sample scoring; strategies include
-    `hybrid` (technical + ML), `ensemble`, `ml`, momentum, MA-cross, breakout.
+    `hybrid` (technical + ML), `ensemble`, `ml`, momentum, MA-cross, breakout,
+    **`supertrend`**, **`donchian`** (Turtle channel breakout), **`rsi2`**
+    (Connors pullback in a trend), **`macd_trend`** (200-bar filter),
+    **`adx_trend`** (ADX/DMI), **`keltner_breakout`** and **`trend_momentum`**
+    (time-series momentum, volatility-scaled).
   - `advanced_backtest.py` — **event-driven backtester**: signals at bar *t*
     close execute at bar *t+1* open (no look-ahead); per-side commission,
     slippage, half-spread, square-root market impact and an optional
@@ -73,7 +94,8 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
     or full short support; closed-trade ledger, equity/drawdown series,
     benchmark-relative metrics, monthly returns and Monte Carlo.
   - `strategy_rules.py` — **Strategy Lab rule DSL**: a structured, whitelisted
-    JSON rule set (no `eval` / arbitrary code) with 33 indicators, 6 operators
+    JSON rule set (no `eval` / arbitrary code) with **64 indicators** (price,
+    trend, momentum, mean reversion, volatility, volume), 6 operators
     (`>`, `>=`, `<`, `<=`, `crosses above/below`), up to 24 nested AND/OR/NOT
     conditions, optional short entry/exit, validation errors for unknown
     indicators/operators, and a human-readable description of the rules.
@@ -127,6 +149,20 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
     live feeds, date-aware DB cache, and a **deterministic, regime-switching
     synthetic generator** fallback. `DATA_FEED_POLICY=official` excludes
     unofficial Yahoo Finance and OpenBB/yfinance.
+  - `live_feed.py` + `realtime_tape.py` — real-time tick store and streaming.
+    Crypto: keyless **Binance** public WebSocket (primary) with automatic
+    **Bybit** → **OKX** failover and a stale-feed watchdog. US stocks/ETFs:
+    **Finnhub** WebSocket (keyed). Forex/spot metals: **Twelve Data** WebSocket
+    (keyed). Keyless fallback tape: CNBC quote cache (FX majors, indices,
+    futures, US stocks) and **gold-api.com** spot metals (XAU/XAG/XPT/XPD),
+    polled every 8 s for symbols on screen. `GET /api/chart/live/status` and
+    `/api/chart/tape/status` expose secret-free health. Resting tick overlay is
+    applied to the forming candle and quotes with session-aware freshness
+    (crypto 24/7, FX weekend close, futures breaks, NYSE holidays).
+  - `routers/websocket.py` — authenticated `/ws/market` now pushes live ticks
+    from `live_feed` within ~0.75 s (subscribing also registers feed interest),
+    with a 15 s REST quote safety net for instruments without a streaming tick
+    source. Per-user connection cap (5) and per-socket symbol cap (20).
   - `model_registry.py` — persists trained meta-models + metrics as JSON.
   - `local_engine.py` — multi-sleeve hybrid analysis (technical + ML +
     momentum/reversion/sentiment/fundamental/risk) used by every agent.
@@ -145,18 +181,23 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
 ### Frontend (React 18 · Vite · TypeScript · Tailwind · Zustand · React Query)
 - Dashboard (metrics, performance, agent status), **Signals scanner + ML
   precision panel**, **Execution & Orders** desk, Markets, Agents fleet,
-  **Backtesting suite** (Simulator, Strategy Lab, Optimizer, Results),
+  **Backtesting suite** (Simulator, Strategy Lab, Optimizer, Playbook, Results),
   Sentiment, Portfolio, Settings — with auth flow and typed API client.
   Settings → **AI Providers** manages any number of endpoints (preset picker +
   fully custom, test connection, fetch models, set default).
 - **Backtesting suite**: the Simulator exposes every advanced-engine input
   (costs, exits, sizing, risk controls, shorting, Monte Carlo) with presets and
   shared validation; **Strategy Lab** builds AND/OR/NOT rule trees from the
-  catalog's whitelisted indicators and operators with live descriptions;
-  **Optimizer** runs grid search, shows the in-sample leaderboard, untouched
-  holdout result, top-k out-of-sample comparison, Deflated Sharpe and Monte
-  Carlo; **Results** renders the equity curve, drawdown, monthly-return
-  heatmap, trade ledger, cost breakdown, risk events and Monte Carlo fan chart.
+  catalog's 64 whitelisted indicators and operators with live descriptions and
+  11 research-backed presets (RSI pullback, golden cross, MACD/trend filter,
+  Supertrend + ADX, Turtle/Donchian breakout, Connors RSI-2, Keltner breakout,
+  time-series momentum + ADX, Bollinger reversion, volume breakout);
+  **Optimizer** runs grid search for 14 strategies, shows the in-sample
+  leaderboard, untouched holdout result, top-k out-of-sample comparison,
+  Deflated Sharpe and Monte Carlo; **Playbook** tab documents the evidence,
+  tested rules, regimes, caveats and indicator field guide; **Results** renders
+  the equity curve, drawdown, monthly-return heatmap, trade ledger, cost
+  breakdown, risk events and Monte Carlo fan chart.
 - **Execution desk**: Demo/Real account switch with activation checklist, a
   ticket supporting the account mode's allowed order types (Demo: market,
   limit, stop, stop-limit, trailing stop; Real: market, limit) with conditional
@@ -166,17 +207,30 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   table with type/trigger details (trailing-stop live level, triggered badge).
   Demo state auto-refreshes every 15 s while the tab is visible.
 - **Chart Terminal** (`/chart`): a TradingView-style workspace built in-app on
-  Apache-2.0 `lightweight-charts` plus our own canvas overlay — 40+ indicators,
-  19 drawing tools (incl. Fib extension/channel, pitchfork, freehand brush and
-  long/short position boxes) with object show/hide/lock, undo/redo and
-  per-symbol persistence, screener, technicals gauge, price alerts, watchlist
-  and snapshot export. Every series is
+  Apache-2.0 `lightweight-charts` plus our own canvas overlay — 26 chart
+  indicators/studies, **25 drawing tools** (trend/ray/extended lines, horizontal
+  ray/line, vertical line, arrow, Fib retracement/extension/channel, **Fib time
+  zones**, **Gann fan**, rectangle, ellipse, parallel channel, **regression
+  channel**, Andrew's pitchfork, **order block**, **fair value gap**, freehand
+  brush, text note, long/short position boxes, measure) with object
+  show/hide/lock, undo/redo and per-symbol persistence. The drawing overlay
+  sits above the chart panes so clicks and drags land on the drawing canvas
+  (previously it was stacked beneath the candles and tools appeared dead); the
+  redraw loop has a fallback for throttled/embedded browsers. Real-time ticks
+  from `/ws/market` update the watchlist, header price and forming candle
+  without waiting for the REST poll; a top-bar pill shows `stream live` or
+  `polling`. Screener, technicals gauge, price alerts, watchlist and snapshot
+  export are built in. Every series is
   badged with its true upstream (`LIVE · YAHOO`, `LIVE · POLYGON`,
   `LIVE · TWELVEDATA`, `LIVE · ALPACA`, `LIVE · CCXT`, `SYNTHETIC DATA`) across
   a global feed chain: keyed providers → Yahoo → CCXT exchanges → simulator
   (`DATA_FEED_POLICY=official` skips Yahoo and OpenBB so only documented keyed
   APIs, direct exchange APIs and the labelled simulator remain; there is no
   keyless official global stock/ETF/FX feed). See [`docs/CHART.md`](docs/CHART.md).
+- **Settings → Live Data**: real-time provider health card (crypto/stocks/forex
+  provider, connected state, watched symbols, last tick age, reconnects,
+  Binance→Bybit→OKX failover state) plus keyless CNBC/gold-api tape counters;
+  auto-refreshes every 10 s while visible. Tokens/keys are never shown.
 - **Settings → Data & Brokers**: masked credential manager for 19 integrations
   across market data (Massive/Polygon, Twelve Data, Tiingo, Alpha Vantage,
   Finnhub), env-fallback LLM keys, brokers/prediction markets (incl. Alpaca,
@@ -189,7 +243,7 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   health checks, Makefile, TLS script.
 
 ### Tested
-`878` backend tests (engine determinism, no-look-ahead, causal features, risk
+`908` backend tests (engine determinism, no-look-ahead, causal features, risk
 limits, optimizer weights, ML pipeline, all broker adapters, LLM client + AI
 provider registry (encryption at rest, key redaction, SSRF rules, CRUD,
 ownership isolation, test/probe, agent review), credential storage (masking,
@@ -203,6 +257,10 @@ shorting, drawdown breaker), **walk-forward / holdout optimizer and Deflated
 Sharpe / Monte Carlo robustness**, **paper order triggers** (stop, stop-limit,
 trailing stop), **TWAP/VWAP algo scheduling, retries, cancellation and
 Demo-only enforcement**, **TCA shortfall math**, symbol-injection defenses,
+**extended indicator causality (ADX/DMI, Supertrend, Ichimoku, Donchian,
+Keltner, RSI-2, OBV, MFI, VWAP…)**, **the seven new evidence-based strategies**
+in the vectorised and event-driven engines + optimizer grids, **Binance-first
+crypto stream handlers with Bybit/OKX failover and `/ws/market` tick push**,
 full API smoke + agent lifecycle + execution + backtest + chart workspace
 (prev-close semantics, global feed chain, multi-exchange CCXT, screener
 caching, CORS-on-429).
@@ -342,6 +400,32 @@ every prediction is genuinely out-of-sample.
 
 ## Premium research & execution
 
+### Real-time data: what runs free, what is keyed
+
+| Market | Streaming source | Free? | Notes |
+|---|---|---|---|
+| **Crypto** (`BTC/USDT`, `ETH/USDT`, …) | **Binance** public WebSocket (primary) → automatic **Bybit** → **OKX** failover; CCXT for history | **Yes, keyless** | Public exchange streams; no key or subscription. Cap 60 symbols per feed. |
+| **US stocks / ETFs** (`AAPL`, `SPY`, …) | **Finnhub** WebSocket (keyed); keyless CNBC tape fallback | Free Finnhub tier / keyless fallback | Keyed Finnhub gives tick-by-tick US trades; without it the 8 s CNBC tape updates quotes. |
+| **Forex majors & crosses** (`EURUSD`, `GBPUSD`, `USDJPY`, …) | **Twelve Data** WebSocket (keyed) + keyless **CNBC** tape | Free Twelve Data tier / keyless fallback | Works with or without a key. OTC market — no central order book. |
+| **Spot metals** (`XAUUSD`, `XAGUSD`, `XPTUSD`, `XPDUSD`) | **Twelve Data** WebSocket (keyed) + keyless **gold-api.com** tape | Free tier / keyless fallback | Real-time spot ticks and chart overlays; history from Twelve Data. |
+| **Futures & indices** (`GC=F`, `CL=F`, `^GSPC`, …) | Keyed providers / Yahoo (delayed) + keyless CNBC quote tape | Free (delayed bars, live-ish quote tape) | Yahoo futures quotes are marked DELAYED; the tape gives fresher quotes for on-screen symbols. |
+
+- **Push, not just polling**: the chart/watchlist opens an authenticated
+  `/ws/market` WebSocket; subscribing registers feed interest, the backend
+  flushes fresh ticks every ~0.75 s, and the UI merges them into the header
+  price, watchlist rows and forming candle (coalesced to ~2.5 repaints/sec)
+  while REST polls reconcile authoritative OHLCV every 6–15 s.
+- **Transparency**: the chart header shows `LIVE · BINANCE` / `LIVE · FINNHUB`
+  / `LIVE · TWELVEDATA` / `LIVE · GOLDAPI` / `DELAYED · YAHOO` /
+  `SYNTHETIC DATA` plus `stream live` or `polling`, live-tick age, and
+  market-closed status. `GET /api/chart/live/status` reports each feed's
+  provider, connection state, last-tick time and (for crypto) the active
+  primary/fallback venues without leaking any token.
+- **Limits**: free feeds can lag, throttle or differ slightly between
+  providers; depth/L2 order-book data requires the keyed vendor/broker path;
+  forex and spot metals are OTC (no exchange order book). Nothing here is a
+  guarantee of execution quality or profit.
+
 ### Backtesting suite
 - **Simulator** — full control over the event-driven engine: fee/slippage/
   spread/impact bps, max participation, stop-loss / trailing-stop / take-profit
@@ -371,6 +455,35 @@ every prediction is genuinely out-of-sample.
 These are historical simulations and statistical summaries, not predictions.
 Optimizer and Monte Carlo outputs describe what *could* have happened under
 the tested assumptions; they do not guarantee future returns.
+
+### Evidence-based strategy library (Playbook tab + Simulator/Optimizer)
+
+The **Playbook** tab in Backtest summarises the strategy families with the
+strongest published long-run evidence and maps each to a simulator strategy and
+a Strategy Lab preset:
+
+| Strategy | Idea | Default rules | Main risk |
+|---|---|---|---|
+| `trend_momentum` | Time-series momentum + trend filter, vol-scaled (Moskowitz/Ooi/Pedersen 2012; Hurst/Ooi/Pedersen 2017) | 60-bar return sign; long only above 200-SMA, short below; 20-bar vol targeting | Whipsaws in ranges, long drawdowns |
+| `donchian` | Donchian / Turtle channel breakout | Enter on close beyond prior 20-bar high/low; exit on opposite prior 20-bar bound | False breakouts in quiet ranges |
+| `supertrend` | Supertrend (ATR 10 × 3) + ADX/DMI regime filter | Trade in Supertrend direction when ADX ≥ threshold and DI agrees; exit on flip/ADX fade | Lagging entries; stop hunts |
+| `rsi2` | Connors RSI-2 pullback | Long when close > 200-SMA and RSI(2) < 10; exit above 5-SMA or RSI(2) > 70 | Regime dependence, gaps, costs |
+| `macd_trend` | MACD crossover + 200-SMA trend filter | Long on MACD cross up above 200-SMA; short on cross down below it | Late entries, range whipsaw |
+| `adx_trend` | ADX/DMI trend-strength following | Long when ADX ≥ threshold and +DI > −DI; mirror for shorts | Choppy transitions |
+| `keltner_breakout` | Keltner channel (EMA-20 ± 2×ATR-10) | Enter on close outside channel; exit at EMA-20 midline | Range whipsaws |
+| `ensemble` / `hybrid` | Multi-factor ensemble (+ ML meta-model) | Weighted trend/momentum/mean-reversion/volume sleeves, volatility-target sizing | Not magic; validate weights/thresholds |
+
+- **New indicators** (causal, available to the backtester, optimizer, Strategy
+  Lab and the ML feature frame): ADX/DMI (14), Stochastic (14,3), Williams %R,
+  CCI (20), MFI (14), OBV + OBV EMA-20, rolling VWAP-20, Donchian channels
+  (including prior-bar bounds for breakout rules), Keltner channels, Supertrend
+  (line + direction), Ichimoku (Tenkan/Kijun/Span A/B, unshifted), RSI-2, SMA-5,
+  EMA-20/50 and volume ratio-20 — **64 rule indicators** in total.
+- **Playbook discipline**: every preset is a template, not a signal service.
+  Validate it on your symbol/timeframe with costs via the **Optimizer**
+  (in-sample grid → single untouched holdout, top-k OOS, Deflated Sharpe,
+  Monte Carlo) before risking anything. Evidence quality is not a profit
+  guarantee; past performance does not predict future results.
 
 ### Execution desk (paper-first)
 - **Advanced order types** — `stop`, `stop_limit` and `trailing_stop` are
@@ -439,11 +552,12 @@ See `.env.example` and `.env.production.example`.
 | GET/POST | `/api/models` · `/api/models/train` | Model registry + training |
 | GET | `/api/market/quote` · `/api/market/ohlcv` | Market data |
 | GET | `/api/chart/catalog` · `/api/chart/ohlcv` · `/api/chart/quotes` · `/api/chart/screener` · `/api/chart/sources` | Chart Terminal (bars, quotes, screener, global feed inventory) |
+| GET | `/api/chart/live/status` · `/api/chart/tape/status` | Secret-free live-feed health (Binance/Bybit/OKX, Finnhub, Twelve Data; keyless CNBC/gold-api tape) |
 | GET | `/api/prediction/markets` | PMXT / Polymarket / Kalshi |
 | POST | `/api/portfolio/optimize` · `/api/portfolio/positions` | Portfolio + risk |
 | GET | `/api/portfolio/risk-analytics` | VaR/CVaR/correlation |
 | POST | `/api/sentiment/analyze` | Sentiment |
-| WS | `/ws/market` | Live quotes/streaming |
+| WS | `/ws/market` | Authenticated real-time ticks (~0.75 s push) + quote safety net |
 | GET | `/api/health` · `/api/metrics` | Health / Prometheus |
 
 ---
@@ -466,7 +580,7 @@ omnitrader/
 │   │   └── main.py
 │   ├── alembic/           # migrations (portable)
 │   ├── scripts/           # seed_db.py, demo.py
-│   ├── tests/             # pytest suite (878 tests)
+│   ├── tests/             # pytest suite (908 tests)
 │   └── requirements*.txt
 ├── frontend/              # React + Vite + TS
 ├── agents/                # optional external-framework adapters

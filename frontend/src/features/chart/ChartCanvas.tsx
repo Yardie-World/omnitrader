@@ -220,6 +220,7 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
     moved: boolean;
   } | null>(null);
   const rafRef = useRef<number | null>(null);
+  const redrawTimerRef = useRef<number | null>(null);
   // Latest redraw callback, read by the ResizeObserver so a theme/palette change
   // is honoured after a pure resize (the observer closure is created once).
   const redrawRef = useRef<() => void>(() => {});
@@ -285,6 +286,7 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
         interval: data.interval,
         precision: data.precision,
         palette,
+        bars: data.bars,
       });
     }
     if (p.activeTool !== 'cursor') {
@@ -302,7 +304,7 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
       if (points.length === 0) {
         if (cursor) {
           drawDrawing(ctx, { ...ghost, points: [cursor] }, vp, {
-            draft: true, cursor: null, interval: data.interval, precision: data.precision, palette,
+            draft: true, cursor: null, interval: data.interval, precision: data.precision, palette, bars: data.bars,
           });
         }
       } else {
@@ -312,6 +314,7 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
           interval: data.interval,
           precision: data.precision,
           palette,
+          bars: data.bars,
         });
       }
       if (cursor) drawDraftCursor(ctx, vp, cursor, data.precision, p.drawingColor, palette);
@@ -320,10 +323,29 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
 
   const scheduleRedraw = () => {
     if (rafRef.current != null) return;
-    rafRef.current = requestAnimationFrame(() => {
+    const rafId = requestAnimationFrame(() => {
+      if (rafRef.current !== rafId) return;
       rafRef.current = null;
+      if (redrawTimerRef.current != null) {
+        window.clearTimeout(redrawTimerRef.current);
+        redrawTimerRef.current = null;
+      }
       redraw();
     });
+    rafRef.current = rafId;
+    // Fallback for occluded/background tabs and embedded webviews where
+    // requestAnimationFrame is throttled or paused: still repaint promptly.
+    redrawTimerRef.current = window.setTimeout(() => {
+      if (rafRef.current !== rafId) return;
+      try {
+        cancelAnimationFrame(rafId);
+      } catch {
+        /* ignore */
+      }
+      rafRef.current = null;
+      redrawTimerRef.current = null;
+      redraw();
+    }, 80);
   };
 
   // ------------------------------------------------------------------ //
@@ -770,7 +792,14 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
   // Unmount cleanup
   useEffect(() => {
     return () => {
-      if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+      if (rafRef.current != null) {
+        try {
+          cancelAnimationFrame(rafRef.current);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (redrawTimerRef.current != null) window.clearTimeout(redrawTimerRef.current);
       disposeChart();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1035,13 +1064,19 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleCanvasMouseDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const p = propsRef.current;
     if (p.activeTool === 'cursor') return;
-    if (e.button !== 0) {
+    if (e.button !== 0 && e.pointerType === 'mouse') {
       draftRef.current = null;
       scheduleRedraw();
       return;
+    }
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* pointer capture is best-effort (older browsers / synthetic events) */
     }
     const pos = clientToCanvas(e.clientX, e.clientY);
     if (!pos) return;
@@ -1081,7 +1116,7 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
     scheduleRedraw();
   };
 
-  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleCanvasMouseMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (propsRef.current.activeTool === 'cursor') return;
     const pos = clientToCanvas(e.clientX, e.clientY);
     if (!pos) return;
@@ -1188,13 +1223,19 @@ const ChartCanvas = forwardRef<ChartCanvasHandle, Props>(function ChartCanvas(pr
       <canvas
         ref={canvasRef}
         className="absolute inset-0 h-full w-full"
+        data-testid="chart-drawing-canvas"
         style={{
+          // Must sit ABOVE lightweight-charts' internal pane/crosshair canvases
+          // (which use z-index 1-2), otherwise pointer events hit the chart and
+          // every drawing is painted hidden underneath the candles.
+          zIndex: 5,
           pointerEvents: activeTool === 'cursor' ? 'none' : 'auto',
           cursor: activeTool === 'cursor' ? 'default' : 'crosshair',
+          touchAction: activeTool === 'cursor' ? 'auto' : 'none',
         }}
-        onMouseDown={handleCanvasMouseDown}
-        onMouseMove={handleCanvasMouseMove}
-        onMouseLeave={handleCanvasMouseLeave}
+        onPointerDown={handleCanvasMouseDown}
+        onPointerMove={handleCanvasMouseMove}
+        onPointerLeave={handleCanvasMouseLeave}
         onContextMenu={(e) => {
           if (activeTool !== 'cursor') {
             e.preventDefault();

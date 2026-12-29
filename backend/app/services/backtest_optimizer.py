@@ -128,6 +128,116 @@ PARAM_SCHEMAS: Dict[str, List[Dict[str, Any]]] = {
             "default": 0.15,
         },
     ],
+    "supertrend": [
+        {
+            "name": "atr_period",
+            "label": "ATR period (bars)",
+            "values": [7, 10, 14, 20],
+            "default": 10,
+        },
+        {
+            "name": "multiplier",
+            "label": "ATR multiplier",
+            "values": [2.0, 2.5, 3.0, 3.5, 4.0],
+            "default": 3.0,
+        },
+    ],
+    "donchian": [
+        {
+            "name": "entry",
+            "label": "Entry channel (bars)",
+            "values": [10, 20, 40, 55],
+            "default": 20,
+        },
+        {
+            "name": "exit",
+            "label": "Exit channel (bars)",
+            "values": [5, 10, 20],
+            "default": 10,
+        },
+    ],
+    "rsi2": [
+        {
+            "name": "entry",
+            "label": "RSI entry level",
+            "values": [5, 10, 15, 20, 25],
+            "default": 10,
+        },
+        {
+            "name": "exit",
+            "label": "RSI exit level",
+            "values": [60, 65, 70, 75, 80],
+            "default": 70,
+        },
+    ],
+    "macd_trend": [
+        {
+            "name": "fast",
+            "label": "Fast EMA",
+            "values": [8, 12, 16],
+            "default": 12,
+        },
+        {
+            "name": "slow",
+            "label": "Slow EMA",
+            "values": [21, 26, 30, 35],
+            "default": 26,
+        },
+        {
+            "name": "signal",
+            "label": "Signal EMA",
+            "values": [9],
+            "default": 9,
+        },
+    ],
+    "adx_trend": [
+        {
+            "name": "adx_period",
+            "label": "ADX period",
+            "values": [10, 14, 20],
+            "default": 14,
+        },
+        {
+            "name": "adx_threshold",
+            "label": "ADX threshold",
+            "values": [15, 20, 25, 30],
+            "default": 20,
+        },
+    ],
+    "keltner_breakout": [
+        {
+            "name": "ema_period",
+            "label": "EMA period",
+            "values": [20, 30, 50],
+            "default": 20,
+        },
+        {
+            "name": "atr_period",
+            "label": "ATR period",
+            "values": [10, 14, 20],
+            "default": 10,
+        },
+        {
+            "name": "multiplier",
+            "label": "ATR multiplier",
+            "values": [1.5, 2.0, 2.5, 3.0],
+            "default": 2.0,
+        },
+    ],
+    "trend_momentum": [
+        {
+            "name": "lookback",
+            "label": "Momentum lookback",
+            "values": [20, 60, 90, 120, 180],
+            "default": 60,
+        },
+        {
+            "name": "vol_target",
+            "label": "Volatility target",
+            "values": [0.10, 0.15, 0.20],
+            "default": 0.15,
+        },
+    ],
 }
 
 _METRIC_KEYS = (

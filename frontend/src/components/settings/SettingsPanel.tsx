@@ -6,6 +6,7 @@ import ConnectionsSettings from './ConnectionsSettings';
 import SystemSettings from './SystemSettings';
 import AgentSettings from './AgentSettings';
 import TelegramAlertsSettings from './TelegramAlertsSettings';
+import LiveDataSettings from './LiveDataSettings';
 import { useAuthStore } from '../../stores/authStore';
 
 export default function SettingsPanel() {
@@ -15,6 +16,7 @@ export default function SettingsPanel() {
     // Prominent first tab (and default): the active-hours window the alert
     // watcher obeys lives here, alongside bot commands and a test button.
     { id: 'telegram', label: 'Telegram Alerts', content: <TelegramAlertsSettings /> },
+    { id: 'live', label: 'Live Data', content: <LiveDataSettings /> },
     { id: 'profile', label: 'Profile', content: <ProfileSettings /> },
     { id: 'api', label: 'AI Agent Integrations', content: <APISettings /> },
     // Credential management writes provider/broker secrets to .env and is
