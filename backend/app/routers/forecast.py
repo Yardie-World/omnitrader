@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.models.user import User
 from app.routers.auth import get_current_user
+from app.utils.security import mask_secret
 from app.services.market_data import MarketDataService
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,7 @@ async def kronos_forecast(req: ForecastRequest, user: User = Depends(get_current
     try:
         ohlcv = await market.get_ohlcv(symbol, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"), interval)
     except Exception as exc:
-        raise HTTPException(400, f"Could not load history for {symbol}: {str(exc)[:160]}")
+        raise HTTPException(400, f"Could not load history for {symbol}: {mask_secret(str(exc))[:160]}")
 
     source = ohlcv.get("source")
     if source == "synthetic":

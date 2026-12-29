@@ -269,7 +269,7 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   health checks, Makefile, TLS script.
 
 ### Tested
-`915` backend tests (engine determinism, no-look-ahead, causal features, risk
+`917` backend tests (engine determinism, no-look-ahead, causal features, risk
 limits, optimizer weights, ML pipeline, all broker adapters, LLM client + AI
 provider registry (encryption at rest, key redaction, SSRF rules, CRUD,
 ownership isolation, test/probe, agent review), credential storage (masking,
@@ -289,7 +289,9 @@ in the vectorised and event-driven engines + optimizer grids, **Binance-first
 crypto stream handlers with Bybit/OKX failover and `/ws/market` tick push**,
 **per-source tick storage and source-pinned subscriptions/queries (Binance,
 Bybit, OKX, Twelve Data, Finnhub, keyless) plus delayed-flag clearing on fresh
-ticks**, full API smoke + agent lifecycle + execution + backtest + chart workspace
+ticks**, **security hardening** (news headline URLs restricted to http/https,
+masked provider errors, agent-log paths taken from the verified DB id and
+path-sanitised), full API smoke + agent lifecycle + execution + backtest + chart workspace
 (prev-close semantics, global feed chain, multi-exchange CCXT, screener
 caching, CORS-on-429).
 Run with `make test-backend`.
@@ -615,7 +617,7 @@ omnitrader/
 │   │   └── main.py
 │   ├── alembic/           # migrations (portable)
 │   ├── scripts/           # seed_db.py, demo.py
-│   ├── tests/             # pytest suite (915 tests)
+│   ├── tests/             # pytest suite (917 tests)
 │   └── requirements*.txt
 ├── frontend/              # React + Vite + TS
 ├── agents/                # optional external-framework adapters

@@ -64,7 +64,7 @@ async def _llm_review(db: AsyncSession, user: User, symbol: str, signal: dict, c
     except SecretDecryptError:
         return {"skipped": "stored provider credential cannot be decrypted; re-enter the API key"}
     except LookupError as exc:
-        return {"skipped": f"provider unavailable: {exc}"}
+        return {"skipped": f"provider unavailable: {mask_secret(str(exc))[:160]}"}
     if not client.available:
         return {"skipped": "no API key configured for the selected provider"}
     if config.get("model"):
@@ -337,9 +337,13 @@ async def get_agent_logs(
     from app.config import DATA_DIR
 
     result = await db.execute(select(Agent).where(Agent.id == agent_id, Agent.user_id == user.id))
-    if not result.scalar_one_or_none():
+    row = result.scalar_one_or_none()
+    if not row:
         raise HTTPException(404, "Agent not found")
-    path = DATA_DIR / "logs" / f"agent_{agent_id}.log"
+    # Use the verified DB identifier (never the raw path parameter) and strip
+    # path separators so a crafted id can never escape DATA_DIR/logs.
+    safe_id = str(row.id).replace("/", "_").replace("\\", "_").replace("..", "_")
+    path = DATA_DIR / "logs" / f"agent_{safe_id}.log"
     if not path.exists():
         return {"agent_id": agent_id, "lines": []}
     with open(path, "r", encoding="utf-8", errors="replace") as fh:

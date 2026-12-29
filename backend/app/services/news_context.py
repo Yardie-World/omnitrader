@@ -20,6 +20,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from app.services import key_pool, providers
 from app.utils.security import mask_secret
@@ -74,6 +75,28 @@ def _norm(value: Optional[float], scale: float = 2.0) -> float:
     if value is None or not math.isfinite(value):
         return 0.0
     return _clip(value / scale, -1.0, 1.0)
+
+
+def _safe_http_url(value: Any, limit: int = 300) -> str:
+    """Return *value* only when it is an absolute http(s) URL (else "").
+
+    Upstream news feeds are untrusted input and the URL is rendered as an
+    anchor in the chart Edge panel: allowing ``javascript:`` / ``data:`` URLs
+    would be a clickable-XSS vector (CWE-79 / CWE-601). Mirrors the same guard
+    already used by ``osiris_news._safe_http_url``.
+    """
+    raw = str(value or "").strip()
+    if not raw or len(raw) > limit:
+        return ""
+    if any(ord(ch) < 32 or ch in " \t\r\n" for ch in raw):
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return ""
+    return raw
 
 
 def _unavailable(reason: str, **extra: Any) -> Dict[str, Any]:
@@ -248,7 +271,7 @@ async def get_news_brief(
                     "headline": str(row.get("headline") or "")[:200],
                     "source": str(row.get("source") or "")[:60],
                     "datetime": dt,
-                    "url": str(row.get("url") or "")[:300],
+                    "url": _safe_http_url(row.get("url"), 300),
                     "label": detail.get("label"),
                     "compound": detail.get("compound"),
                 })

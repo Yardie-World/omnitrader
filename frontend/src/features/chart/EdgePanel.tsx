@@ -1,6 +1,6 @@
 import { RefreshCw } from 'lucide-react';
 import type { ChartInterval, EdgeCalendarEvent, EdgeResult, EdgeStats } from './types';
-import { TV } from './lib/format';
+import { TV, safeExternalUrl } from './lib/format';
 
 interface Props {
   data: EdgeResult | null;
@@ -297,8 +297,8 @@ export default function EdgePanel({ data, loading, error, onRefresh, symbol, int
                   <span style={{ color: (h.compound || 0) > 0.15 ? TV.up : (h.compound || 0) < -0.15 ? TV.down : TV.textMuted }}>
                     {h.compound != null ? `${h.compound >= 0 ? '+' : ''}${h.compound.toFixed(1)}` : '·'}
                   </span>{' '}
-                  {h.url ? (
-                    <a href={h.url} target="_blank" rel="noreferrer" style={{ color: TV.text }} className="hover:underline">{h.headline}</a>
+                  {safeExternalUrl(h.url) ? (
+                    <a href={safeExternalUrl(h.url) ?? undefined} target="_blank" rel="noreferrer" style={{ color: TV.text }} className="hover:underline">{h.headline}</a>
                   ) : (
                     <span style={{ color: TV.text }}>{h.headline}</span>
                   )}

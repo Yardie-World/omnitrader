@@ -290,6 +290,21 @@ export function effectiveAgeSeconds(payload: {
   return null;
 }
 
+/** Return an absolute http(s) URL, or null for unsafe/malformed schemes
+ * (e.g. javascript:/data:) coming from external feeds. */
+export function safeExternalUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }

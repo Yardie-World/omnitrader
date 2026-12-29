@@ -885,6 +885,9 @@ export default function ChartWorkspace() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Shortcuts target the single-chart workspace only; while the split
+      // multi-chart view is open they must not delete/undo hidden drawings.
+      if (multi) return;
       const target = e.target as HTMLElement | null;
       const typing =
         !!target &&
@@ -936,7 +939,7 @@ export default function ChartWorkspace() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedId, activeTool, drawings, deleteObject, undo, redo, toggleFullscreen]);
+  }, [selectedId, activeTool, drawings, deleteObject, undo, redo, toggleFullscreen, multi]);
 
   // ------------------------------------------------------------------ //
   // Multi-chart split workspace
