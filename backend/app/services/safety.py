@@ -35,6 +35,13 @@ settings = get_settings()
 
 ACK_PHRASE = "I UNDERSTAND LIVE TRADING RISK"
 PAPER_BROKERS = {"paper"}
+# Basic order types work on every broker; advanced order types are simulated by
+# the built-in paper broker only and are refused on real-money venues (which
+# have different, broker-specific semantics that are not wired here).
+BASIC_ORDER_TYPES = ("market", "limit")
+ADVANCED_ORDER_TYPES = ("stop", "stop_limit", "trailing_stop")
+ORDER_TYPES = BASIC_ORDER_TYPES + ADVANCED_ORDER_TYPES
+MAX_TRAIL_PERCENT = 50.0
 
 
 def _finite_float(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
@@ -191,6 +198,8 @@ class TradingGuard:
         quantity: float,
         order_type: str = "market",
         limit_price: Optional[float] = None,
+        stop_price: Optional[float] = None,
+        trail_percent: Optional[float] = None,
         asset_class: str = "stock",
         leverage: float = 1.0,
         account_equity: float = 0.0,
@@ -210,8 +219,10 @@ class TradingGuard:
         qty = _finite_float(quantity, 0.0) or 0.0
         if qty <= 0:
             reasons.append("quantity must be a finite number > 0")
-        if order_type not in ("market", "limit"):
+        if order_type not in ORDER_TYPES:
             reasons.append(f"unsupported order_type '{order_type}'")
+        elif order_type in ADVANCED_ORDER_TYPES and is_live:
+            reasons.append(f"order_type '{order_type}' is only available on paper/demo accounts")
         if asset_class not in ASSET_CLASS_STRINGS:
             reasons.append(f"unsupported asset class '{asset_class}'")
         lev = _finite_float(leverage, 0.0) or 0.0
@@ -225,11 +236,19 @@ class TradingGuard:
                 equity = 100_000.0
 
         raw_limit = None if limit_price is None else _finite_float(limit_price, None)
-        if order_type == "limit" and (raw_limit is None or raw_limit <= 0):
-            reasons.append("limit order requires a finite positive limit_price")
+        if order_type in ("limit", "stop_limit") and (raw_limit is None or raw_limit <= 0):
+            reasons.append(f"{order_type} order requires a finite positive limit_price")
+        raw_stop = None if stop_price is None else _finite_float(stop_price, None)
+        if order_type in ("stop", "stop_limit") and (raw_stop is None or raw_stop <= 0):
+            reasons.append(f"{order_type} order requires a finite positive stop_price")
+        raw_trail = None if trail_percent is None else _finite_float(trail_percent, None)
+        if order_type == "trailing_stop" and (raw_trail is None or raw_trail <= 0 or raw_trail > MAX_TRAIL_PERCENT):
+            reasons.append(f"trailing_stop order requires trail_percent between 0 and {MAX_TRAIL_PERCENT:g}")
         quote_price = _finite_float((quote or {}).get("price"), 0.0) or 0.0
-        if order_type == "limit" and raw_limit is not None and raw_limit > 0:
+        if order_type in ("limit", "stop_limit") and raw_limit is not None and raw_limit > 0:
             price = raw_limit
+        elif order_type == "stop" and raw_stop is not None and raw_stop > 0:
+            price = raw_stop
         else:
             price = quote_price
         if price <= 0:
@@ -382,8 +401,11 @@ class TradingGuard:
                 "arm_reason": arm_reason,
                 "symbol": symbol.upper(),
                 "side": side,
+                "order_type": order_type,
                 "quantity": qty,
                 "price": round(price, 8),
+                "stop_price": round(raw_stop, 8) if raw_stop is not None and raw_stop > 0 else None,
+                "trail_percent": raw_trail if raw_trail is not None and raw_trail > 0 else None,
                 "notional": round(notional, 2),
                 "equity": round(equity, 2),
                 "exposure_pct": round(exposure_pct, 2),

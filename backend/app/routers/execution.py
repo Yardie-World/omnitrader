@@ -1,8 +1,10 @@
-"""Execution API — demo/real account modes, brokers, order preview/placement, and safety controls."""
-from typing import Literal, Optional
+"""Execution API — demo/real account modes, brokers, order preview/placement, safety controls,
+paper execution algos (TWAP/VWAP) and transaction-cost analysis."""
+import math
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,9 +14,11 @@ from app.models.order import Order
 from app.models.user import User
 from app.routers.auth import get_current_superuser, get_current_user
 from app.services import safety
-from app.services.execution import accounts
+from app.services.execution import accounts, algos
 from app.services.execution import manager as execution_manager
 from app.services.execution.manager import OrderManager
+from app.services.execution.paper import PaperBroker
+from app.services.market_data import MarketDataService
 
 router = APIRouter()
 settings = get_settings()
@@ -27,13 +31,40 @@ class OrderBody(BaseModel):
     side: str = Field(..., pattern="^(buy|sell)$")
     quantity: float = Field(..., gt=0)
     asset_class: Literal["stock", "crypto", "forex", "commodity", "prediction"] = "stock"
-    order_type: str = Field("market", pattern="^(market|limit)$")
+    order_type: str = Field("market", pattern="^(market|limit|stop|stop_limit|trailing_stop)$")
     limit_price: Optional[float] = Field(default=None, gt=0)
+    stop_price: Optional[float] = Field(default=None, gt=0)
+    trail_percent: Optional[float] = Field(default=None, gt=0, le=50)
     price: Optional[float] = Field(default=None, gt=0)
     confidence: Optional[float] = Field(default=None, ge=0, le=1)
     is_agent: bool = False
     confirm: bool = False
     client_order_id: Optional[str] = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _check_advanced_order_fields(self):
+        # Advanced order types need their trigger field at schema level; the
+        # exact numeric bounds are re-checked by the trading guard so previews
+        # can explain rejections. limit_price for `limit` stays a guard check.
+        if self.order_type in ("stop", "stop_limit") and self.stop_price is None:
+            raise ValueError(f"{self.order_type} order requires stop_price")
+        if self.order_type == "trailing_stop" and self.trail_percent is None:
+            raise ValueError("trailing_stop order requires trail_percent")
+        return self
+
+
+class AlgoBody(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    symbol: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9./=\-]{0,19}$")
+    side: str = Field(..., pattern="^(buy|sell)$")
+    quantity: float = Field(..., gt=0)
+    asset_class: Literal["stock", "crypto", "forex", "commodity", "prediction"] = "stock"
+    algo_type: Literal["twap", "vwap"] = "twap"
+    duration_minutes: int = Field(default=10, ge=1, le=240)
+    slices: int = Field(default=5, ge=2, le=100)
+    limit_price: Optional[float] = Field(default=None, gt=0)
+    price: Optional[float] = Field(default=None, gt=0)
 
 
 class KillSwitchBody(BaseModel):
@@ -62,6 +93,46 @@ def _manager_for(saved_mode: Optional[str], user_id) -> OrderManager:
     if saved_mode == "demo":
         return OrderManager(broker=execution_manager.get_broker(accounts.DEMO_BROKER, user_id=user_id))
     return OrderManager(user_id=user_id)
+
+
+def _paper_account_active(saved_mode: Optional[str]) -> bool:
+    """True when the active execution account routes to the built-in paper broker."""
+    if saved_mode == "demo":
+        return True
+    if saved_mode == "real":
+        return False
+    return (settings.BROKER or "paper").lower() in safety.PAPER_BROKERS
+
+
+async def _sync_paper(db: AsyncSession, user: User, saved_mode: Optional[str]) -> None:
+    """Fill/reject resting paper orders against the latest quote and sync the DB.
+
+    Only runs when the active account is the Demo/paper broker. Live brokers are
+    untouched. Failures are swallowed so read endpoints never break because a
+    single symbol has no quote.
+    """
+    if not _paper_account_active(saved_mode):
+        return
+    broker_name = accounts.DEMO_BROKER if saved_mode == "demo" else (settings.BROKER or "paper").lower()
+    broker = execution_manager.get_broker(broker_name, user_id=user.id)
+    if not isinstance(broker, PaperBroker):
+        return
+    try:
+        await OrderManager(broker=broker).sync_open_orders(db, user)
+    except Exception:  # noqa: BLE001 - sweep is best effort
+        pass
+
+
+def _order_extras(order: Order) -> dict:
+    raw = order.raw if isinstance(order.raw, dict) else {}
+    return {
+        "order_type": order.order_type or "market",
+        "limit_price": order.limit_price,
+        "stop_price": raw.get("stop_price"),
+        "trail_percent": raw.get("trail_percent"),
+        "triggered": raw.get("triggered"),
+        "stop_trigger": raw.get("stop_trigger"),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -114,6 +185,7 @@ async def account(user: User = Depends(get_current_user), db: AsyncSession = Dep
             "connected": False, "locked": True, "simulated": False, "reasons": reasons,
             "cash": None, "equity": None, "buying_power": None, "currency": "USD",
         }
+    await _sync_paper(db, user, saved)
     broker = _direct_broker(saved, user.id)
     snap = await broker.get_account()
     simulated = snap.broker in safety.PAPER_BROKERS
@@ -129,6 +201,7 @@ async def positions(user: User = Depends(get_current_user), db: AsyncSession = D
     _mode, saved, locked, _reasons = await _ctx(db, user.id)
     if locked:
         return []
+    await _sync_paper(db, user, saved)
     broker = _direct_broker(saved, user.id)
     return [
         {"symbol": p.symbol, "quantity": p.quantity, "avg_price": p.avg_price, "current_price": p.current_price,
@@ -173,6 +246,12 @@ async def safety_status(user: User = Depends(get_current_user), db: AsyncSession
             "allow_shorting": settings.ALLOW_SHORTING,
             "block_synthetic_live": settings.BLOCK_SYNTHETIC_LIVE_DATA,
         },
+        "order_types": {
+            "paper": list(safety.ORDER_TYPES),
+            "live": list(safety.BASIC_ORDER_TYPES),
+        },
+        "algo_types": ["twap", "vwap"],
+        "algos_paper_only": True,
     }
 
 
@@ -198,13 +277,14 @@ async def preview_order(body: OrderBody, user: User = Depends(get_current_user),
             "warnings": [],
             "metrics": {"is_live": True, "mode": "real", "locked": True},
             "quote_source": None,
-            "reference_price": float(body.price or body.limit_price or 0.0),
+            "reference_price": float(body.price or body.limit_price or body.stop_price or 0.0),
             "mode": "real",
             "locked": True,
         }
     result = await _manager_for(saved, user.id).preview_order(
         user, db, symbol=body.symbol, side=body.side, quantity=body.quantity,
         asset_class=body.asset_class, order_type=body.order_type, limit_price=body.limit_price,
+        stop_price=body.stop_price, trail_percent=body.trail_percent,
         price=body.price, confidence=body.confidence, is_agent=body.is_agent,
     )
     return {**result, "mode": mode, "locked": False}
@@ -221,7 +301,8 @@ async def place_order(body: OrderBody, user: User = Depends(get_current_user), d
     result = await _manager_for(saved, user.id).place_order(
         user, db,
         symbol=body.symbol, side=body.side, quantity=body.quantity, asset_class=body.asset_class,
-        order_type=body.order_type, limit_price=body.limit_price, price=body.price,
+        order_type=body.order_type, limit_price=body.limit_price, stop_price=body.stop_price,
+        trail_percent=body.trail_percent, price=body.price,
         confidence=body.confidence, is_agent=body.is_agent, confirm=body.confirm,
         client_order_id=body.client_order_id,
     )
@@ -233,6 +314,7 @@ async def place_order(body: OrderBody, user: User = Depends(get_current_user), d
 @router.get("/orders")
 async def list_orders(limit: int = Query(50, ge=1, le=200), user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     _mode, saved, _locked, _reasons = await _ctx(db, user.id)
+    await _sync_paper(db, user, saved)
     query = select(Order).where(Order.user_id == user.id)
     if saved == "demo":
         query = query.where(Order.broker == accounts.DEMO_BROKER)
@@ -242,7 +324,8 @@ async def list_orders(limit: int = Query(50, ge=1, le=200), user: User = Depends
     return [
         {"id": str(o.id), "broker": o.broker, "symbol": o.symbol, "side": o.side, "quantity": o.quantity,
          "filled_quantity": o.filled_quantity, "avg_fill_price": o.avg_fill_price, "status": o.status,
-         "reason": o.reason, "created_at": o.created_at.isoformat() if o.created_at else None}
+         "reason": o.reason, "created_at": o.created_at.isoformat() if o.created_at else None,
+         **_order_extras(o)}
         for o in rows
     ]
 
@@ -259,6 +342,10 @@ async def cancel_order(order_id: str, user: User = Depends(get_current_user), db
         raise HTTPException(400, "This order belongs to the Real account. Switch to Real to cancel it.")
     if saved == "real" and order.broker == accounts.DEMO_BROKER:
         raise HTTPException(400, "This order belongs to the Demo account. Switch to Demo to cancel it.")
+    # Re-evaluate resting paper orders first so an order that already triggered
+    # (and filled) is reported as filled instead of being mislabelled canceled.
+    await _sync_paper(db, user, saved)
+    await db.refresh(order)
     # A filled/rejected/expired order cannot be canceled; without this check a
     # filled order would be relabelled "canceled" even though its fill stands.
     if order.status in ("filled", "canceled", "cancelled", "rejected", "expired"):
@@ -284,4 +371,221 @@ async def brokers(user: User = Depends(get_current_user), db: AsyncSession = Dep
             {"name": "oanda", "configured": bool(settings.OANDA_API_TOKEN and settings.OANDA_ACCOUNT_ID), "description": f"OANDA forex/CFD ({settings.OANDA_ENV})"},
             {"name": "deriv", "configured": bool(settings.DERIV_APP_ID and settings.DERIV_API_TOKEN), "description": f"Deriv synthetic/forex contracts ({settings.DERIV_ACCOUNT_TYPE})"},
         ],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Paper execution algorithms (TWAP / VWAP) — Demo account only
+# --------------------------------------------------------------------------- #
+@router.post("/algos")
+async def create_algo(body: AlgoBody, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Schedule a TWAP/VWAP paper order. Rejected on the Real account."""
+    _mode, saved, locked, reasons = await _ctx(db, user.id)
+    if locked:
+        raise HTTPException(400, "; ".join(reasons)[:500])
+    if not _paper_account_active(saved):
+        raise HTTPException(400, "Execution algos are only available on the Demo (paper) account.")
+    try:
+        symbol = MarketDataService.validate_symbol(body.symbol)
+    except ValueError:
+        raise HTTPException(400, "Invalid symbol")
+
+    max_slices = body.duration_minutes * max(1, int(settings.MAX_ORDERS_PER_MINUTE))
+    if body.slices > max_slices:
+        raise HTTPException(
+            400,
+            f"Too many slices for the duration: {body.slices} slices over {body.duration_minutes} min exceeds the "
+            f"order-rate capacity of {max_slices} (MAX_ORDERS_PER_MINUTE={settings.MAX_ORDERS_PER_MINUTE}).",
+        )
+    slice_qty = body.quantity / body.slices
+    if slice_qty <= 0 or not math.isfinite(slice_qty):
+        raise HTTPException(400, "Slice quantity must be a positive finite number.")
+    if slice_qty > settings.MAX_ORDER_QUANTITY:
+        raise HTTPException(
+            400,
+            f"Each slice is {slice_qty:g} units, above MAX_ORDER_QUANTITY {settings.MAX_ORDER_QUANTITY}. Increase slices or reduce quantity.",
+        )
+    ref_price = body.price or body.limit_price
+    if ref_price is None:
+        try:
+            quote = await MarketDataService().get_quote(symbol)
+            ref_price = float((quote or {}).get("price") or 0.0) if quote else 0.0
+        except Exception:  # noqa: BLE001
+            ref_price = 0.0
+    if ref_price and ref_price > 0:
+        slice_notional = slice_qty * float(ref_price)
+        if slice_notional > settings.MAX_ORDER_NOTIONAL:
+            raise HTTPException(
+                400,
+                f"Each slice is ${slice_notional:,.2f} notional, above MAX_ORDER_NOTIONAL "
+                f"${settings.MAX_ORDER_NOTIONAL:,.2f}. Increase slices or reduce quantity.",
+            )
+    elif body.limit_price is None:
+        raise HTTPException(400, "No price available to validate slice notional; pass price or limit_price.")
+
+    snap = await algos.register_algo(
+        user_id=str(user.id),
+        symbol=symbol,
+        side=body.side,
+        quantity=body.quantity,
+        asset_class=body.asset_class,
+        algo_type=body.algo_type,
+        duration_minutes=body.duration_minutes,
+        slices=body.slices,
+        limit_price=body.limit_price,
+        price=body.price,
+    )
+    return {"algo": snap}
+
+
+@router.get("/algos")
+async def list_algos(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    _mode, _saved, _locked, _reasons = await _ctx(db, user.id)
+    items = await algos.list_algos(str(user.id))
+    return {
+        "algos": items,
+        "paper_only": True,
+        "max_slices_per_minute": settings.MAX_ORDERS_PER_MINUTE,
+        "note": (
+            "Execution algos run on the built-in Demo (paper) account only. Each slice is sent through the full "
+            "safety guard and persisted as a paper order; rate-limited slices are retried automatically."
+        ),
+    }
+
+
+@router.delete("/algos/{algo_id}")
+async def cancel_algo(algo_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    _mode, _saved, _locked, _reasons = await _ctx(db, user.id)
+    snap = await algos.cancel_algo(algo_id, str(user.id))
+    if snap is None:
+        raise HTTPException(404, "Algo not found")
+    return {"algo": snap}
+
+
+# --------------------------------------------------------------------------- #
+# Transaction cost analysis (implementation shortfall vs. placement reference)
+# --------------------------------------------------------------------------- #
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    k = (len(ordered) - 1) * pct
+    lo = math.floor(k)
+    hi = math.ceil(k)
+    if lo == hi:
+        return ordered[int(k)]
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
+
+
+@router.get("/tca")
+async def transaction_cost_analysis(
+    limit: int = Query(200, ge=10, le=500),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Implementation shortfall of filled orders vs. the quote captured at placement.
+
+    Positive shortfall (bps) means the fill was worse than the placement
+    reference price (paid more as a buyer / received less as a seller).
+    Excludes fees from the shortfall figure; broker-reported fees are summed
+    separately. Fills without a stored reference price are counted as uncovered.
+    """
+    _mode, saved, _locked, _reasons = await _ctx(db, user.id)
+    query = select(Order).where(Order.user_id == user.id, Order.status == "filled")
+    if saved == "demo":
+        query = query.where(Order.broker == accounts.DEMO_BROKER)
+    elif saved == "real":
+        query = query.where(Order.broker != accounts.DEMO_BROKER)
+    rows = (await db.execute(query.order_by(Order.created_at.desc()).limit(limit))).scalars().all()
+
+    covered: list[dict] = []
+    uncovered = 0
+    by_type: dict[str, dict] = {}
+    total_fees = 0.0
+    for order in rows:
+        raw = order.raw if isinstance(order.raw, dict) else {}
+        fee = raw.get("fee")
+        if isinstance(fee, (int, float)) and math.isfinite(float(fee)):
+            total_fees += float(fee)
+        ref_price = raw.get("reference_price")
+        fill = order.avg_fill_price or 0.0
+        qty = order.filled_quantity or 0.0
+        try:
+            ref = float(ref_price) if ref_price is not None else 0.0
+        except (TypeError, ValueError):
+            ref = 0.0
+        if ref <= 0 or fill <= 0 or qty <= 0:
+            uncovered += 1
+            continue
+        sign = 1.0 if order.side == "buy" else -1.0
+        shortfall_bps = sign * (fill - ref) / ref * 10_000.0
+        notional = fill * qty
+        cost = shortfall_bps / 10_000.0 * notional
+        entry = {
+            "order_id": str(order.id),
+            "symbol": order.symbol,
+            "side": order.side,
+            "order_type": order.order_type or "market",
+            "quantity": round(qty, 8),
+            "reference_price": round(ref, 6),
+            "fill_price": round(fill, 6),
+            "shortfall_bps": round(shortfall_bps, 2),
+            "cost": round(cost, 4),
+            "notional": round(notional, 2),
+            "fee": round(float(fee), 4) if isinstance(fee, (int, float)) and math.isfinite(float(fee)) else None,
+            "broker": order.broker,
+            "created_at": order.created_at.isoformat() if order.created_at else None,
+        }
+        covered.append(entry)
+        bucket = by_type.setdefault(entry["order_type"], {"count": 0, "notional": 0.0, "cost": 0.0})
+        bucket["count"] += 1
+        bucket["notional"] += notional
+        bucket["cost"] += cost
+
+    n = len(covered)
+    total_notional = sum(e["notional"] for e in covered)
+    total_cost = sum(e["cost"] for e in covered)
+    bps_values = [e["shortfall_bps"] for e in covered]
+    gross_shortfall_bps = (total_cost / total_notional * 10_000.0) if total_notional > 0 else 0.0
+    all_in_bps = ((total_cost + total_fees) / total_notional * 10_000.0) if total_notional > 0 else 0.0
+    summary = {
+        "n_filled_orders": len(rows),
+        "n_covered": n,
+        "n_uncovered": uncovered,
+        "coverage_pct": round(n / len(rows) * 100.0, 1) if rows else 0.0,
+        "total_notional": round(total_notional, 2),
+        "total_shortfall_cost": round(total_cost, 4),
+        "total_fees": round(total_fees, 4),
+        "avg_shortfall_bps": round(gross_shortfall_bps, 2),
+        "median_shortfall_bps": round(_percentile(bps_values, 0.5), 2),
+        "p90_shortfall_bps": round(_percentile(bps_values, 0.9), 2),
+        "worst_shortfall_bps": round(max(bps_values), 2) if bps_values else 0.0,
+        "best_shortfall_bps": round(min(bps_values), 2) if bps_values else 0.0,
+        "all_in_bps": round(all_in_bps, 2),
+        "total_cost_bps_weighted": round(gross_shortfall_bps, 2),
+        "by_order_type": [
+            {
+                "order_type": k,
+                "count": v["count"],
+                "notional": round(v["notional"], 2),
+                "shortfall_cost": round(v["cost"], 4),
+                "shortfall_bps": round(v["cost"] / v["notional"] * 10_000.0, 2) if v["notional"] > 0 else 0.0,
+            }
+            for k, v in sorted(by_type.items())
+        ],
+    }
+    return {
+        "summary": summary,
+        "orders": covered[:50],
+        "method": (
+            "Implementation shortfall vs. the reference price captured at order placement (limit/stop price when "
+            "supplied, otherwise the mid/quote at placement). Positive bps = worse than reference. Fees are shown "
+            "separately and included in all_in_bps. Excludes opportunity cost on unfilled orders."
+        ),
+        "note": (
+            "Simulated paper fills. Shortfall on a resting order also reflects genuine market drift between "
+            "placement and trigger, not only execution friction."
+        ),
     }

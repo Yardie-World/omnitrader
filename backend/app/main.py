@@ -134,6 +134,14 @@ async def lifespan(app: FastAPI):
             await desk_engine.start()
         except Exception:
             pass
+        # Paper execution algos (TWAP/VWAP): background scheduler releases due
+        # slices through the order manager + safety guard. Paper accounts only.
+        try:
+            from app.services.execution import algos as execution_algos
+
+            execution_algos.start_scheduler()
+        except Exception:
+            pass
     # Optional OpenBB data sidecar (local service): enable the fallback provider
     # in memory when it is reachable. Never edits .env and never blocks startup.
     if settings.ENVIRONMENT != "test":
@@ -173,6 +181,12 @@ async def lifespan(app: FastAPI):
         from app.services import desk_engine
 
         await desk_engine.stop()
+    except Exception:
+        pass
+    try:
+        from app.services.execution import algos as execution_algos
+
+        await execution_algos.stop_scheduler()
     except Exception:
         pass
     if alert_task is not None:

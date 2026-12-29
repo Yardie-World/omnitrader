@@ -137,13 +137,15 @@ class OrderManager:
         asset_class: str = "stock",
         order_type: str = "market",
         limit_price: Optional[float] = None,
+        stop_price: Optional[float] = None,
+        trail_percent: Optional[float] = None,
         price: Optional[float] = None,
         confidence: Optional[float] = None,
         is_agent: bool = False,
     ) -> Dict[str, Any]:
         symbol = symbol.upper()
         quote, account, snapshot = await self._context(symbol)
-        ref_price = float(price or limit_price or (quote or {}).get("price") or 0.0)
+        ref_price = float(price or limit_price or stop_price or (quote or {}).get("price") or 0.0)
         decision = await guard.preflight(
             db,
             user_id=user.id,
@@ -153,6 +155,8 @@ class OrderManager:
             quantity=quantity,
             order_type=order_type,
             limit_price=limit_price,
+            stop_price=stop_price,
+            trail_percent=trail_percent,
             asset_class=asset_class,
             account_equity=account.equity,
             positions=snapshot,
@@ -182,6 +186,8 @@ class OrderManager:
         asset_class: str = "stock",
         order_type: str = "market",
         limit_price: Optional[float] = None,
+        stop_price: Optional[float] = None,
+        trail_percent: Optional[float] = None,
         price: Optional[float] = None,
         confidence: Optional[float] = None,
         is_agent: bool = False,
@@ -199,6 +205,8 @@ class OrderManager:
                 asset_class=asset_class,
                 order_type=order_type,
                 limit_price=limit_price,
+                stop_price=stop_price,
+                trail_percent=trail_percent,
                 price=price,
                 confidence=confidence,
                 is_agent=is_agent,
@@ -218,6 +226,8 @@ class OrderManager:
         asset_class: str = "stock",
         order_type: str = "market",
         limit_price: Optional[float] = None,
+        stop_price: Optional[float] = None,
+        trail_percent: Optional[float] = None,
         price: Optional[float] = None,
         confidence: Optional[float] = None,
         is_agent: bool = False,
@@ -246,7 +256,7 @@ class OrderManager:
                 }
 
         quote, account, snapshot = await self._context(symbol)
-        ref_price = float(price or limit_price or (quote or {}).get("price") or 0.0)
+        ref_price = float(price or limit_price or stop_price or (quote or {}).get("price") or 0.0)
 
         # --- safety gate --------------------------------------------------
         decision = await guard.preflight(
@@ -258,6 +268,8 @@ class OrderManager:
             quantity=quantity,
             order_type=order_type,
             limit_price=limit_price,
+            stop_price=stop_price,
+            trail_percent=trail_percent,
             asset_class=asset_class,
             account_equity=account.equity,
             positions=snapshot,
@@ -293,10 +305,13 @@ class OrderManager:
         result: OrderResult = await self.broker.submit_order(
             OrderRequest(
                 symbol=symbol, side=side, quantity=quantity, order_type=order_type,
-                limit_price=limit_price, asset_class=asset_class,
+                limit_price=limit_price, stop_price=stop_price, trail_percent=trail_percent,
+                asset_class=asset_class, client_order_id=client_order_id,
             )
         )
-        if result.status == "new" and result.broker_order_id:
+        # Resting paper orders (limit / stop / stop-limit / trailing-stop) stay
+        # "new" until the sweep fills them; live brokers still get polled.
+        if result.status == "new" and result.broker_order_id and self.broker.name != "paper":
             result = await self._poll_order(result)
 
         # --- fill sanity --------------------------------------------------
@@ -304,6 +319,17 @@ class OrderManager:
             slippage = abs(result.avg_fill_price / ref_price - 1.0) * 100.0
             if slippage > settings.MAX_FILL_SLIPPAGE_PCT:
                 logger.warning("fill slippage %.2f%% on %s exceeds %.2f%%", slippage, symbol, settings.MAX_FILL_SLIPPAGE_PCT)
+
+        # Keep the quote reference captured at placement so TCA can measure
+        # implementation shortfall later, even if the quote source changes.
+        raw_payload: Dict[str, Any] = dict(result.raw or {})
+        if ref_price > 0:
+            raw_payload.setdefault("reference_price", round(float(ref_price), 8))
+            raw_payload.setdefault("quote_source", (quote or {}).get("source"))
+        if stop_price is not None:
+            raw_payload.setdefault("stop_price", stop_price)
+        if trail_percent is not None:
+            raw_payload.setdefault("trail_percent", trail_percent)
 
         order = Order(
             user_id=user.id,
@@ -320,7 +346,7 @@ class OrderManager:
             avg_fill_price=result.avg_fill_price,
             status=result.status,
             reason=result.reason,
-            raw=result.raw,
+            raw=raw_payload or None,
         )
         db.add(order)
         await db.flush()
@@ -350,10 +376,147 @@ class OrderManager:
             "status": result.status,
             "order_id": str(order.id),
             "broker_order_id": result.broker_order_id,
+            "order_type": order_type,
             "filled_quantity": result.filled_quantity,
             "avg_fill_price": result.avg_fill_price,
             "reason": result.reason,
         }
+
+    async def sync_open_orders(self, db: AsyncSession, user: User) -> list[Dict[str, Any]]:
+        """Sweep resting paper orders and apply fills/rejections to the database.
+
+        Paper orders (limit / stop / stop-limit / trailing-stop) rest on the
+        broker until a later quote crosses their trigger. The execution API
+        calls this before returning account/positions/orders so the DB orders,
+        positions and trades stay in lock-step with the broker. Non-paper
+        brokers do not expose ``sweep_open_orders`` and are a no-op here.
+        """
+        sweep = getattr(self.broker, "sweep_open_orders", None)
+        if sweep is None:
+            return []
+        async with _order_lock():
+            try:
+                updates = await sweep()
+            except Exception as exc:  # noqa: BLE001 - a sweep failure must not break reads
+                logger.warning("Paper order sweep failed: %s", type(exc).__name__)
+                return []
+            if not updates:
+                return []
+            applied: list[Dict[str, Any]] = []
+            for upd in updates:
+                order = (
+                    await db.execute(
+                        select(Order).where(
+                            Order.user_id == user.id,
+                            Order.broker == self.broker.name,
+                            Order.broker_order_id == str(upd.get("id", "")),
+                        )
+                    )
+                ).scalar_one_or_none()
+                if order is None:
+                    continue
+                prev_status = order.status
+                if upd.get("status") == "new":
+                    # Level-only update (trailing stop ratchet / stop-limit
+                    # trigger): mirror the broker's trigger state into raw.
+                    if order.status == "new":
+                        raw_update = dict(order.raw or {})
+                        raw_changed = False
+                        for key in ("stop_trigger", "triggered"):
+                            value = upd.get(key)
+                            if value is not None and raw_update.get(key) != value:
+                                raw_update[key] = value
+                                raw_changed = True
+                        if raw_changed:
+                            order.raw = raw_update
+                            applied.append(
+                                {
+                                    "order_id": str(order.id),
+                                    "status": "new",
+                                    "stop_trigger": raw_update.get("stop_trigger"),
+                                    "triggered": raw_update.get("triggered"),
+                                }
+                            )
+                    continue
+                if upd.get("status") == "rejected":
+                    if prev_status == "rejected":
+                        continue
+                    order.status = "rejected"
+                    order.reason = str(upd.get("reason") or "rejected at trigger")[:256]
+                    rejected_raw = dict(order.raw or {})
+                    rejected_raw.update(
+                        {
+                            "status": "rejected",
+                            "reason": order.reason,
+                            "fee": 0.0,
+                            "filled_quantity": 0.0,
+                            "avg_fill_price": 0.0,
+                            "market_price": upd.get("market_price"),
+                        }
+                    )
+                    order.raw = rejected_raw
+                    db.add(
+                        AuditLog(
+                            user_id=user.id,
+                            action="order_rejected",
+                            resource="order",
+                            resource_id=str(order.id),
+                            details={"symbol": order.symbol, "side": order.side, "broker": self.broker.name,
+                                     "reason": order.reason, "triggered": True},
+                        )
+                    )
+                    _record_order_metric(self.broker.name, "rejected")
+                    applied.append({"order_id": str(order.id), "status": "rejected"})
+                    continue
+                if upd.get("status") != "filled" or prev_status == "filled":
+                    continue
+                order.filled_quantity = float(upd.get("filled_quantity") or order.quantity)
+                order.avg_fill_price = float(upd.get("avg_fill_price") or 0.0)
+                order.status = "filled"
+                order.reason = ""
+                # Mirror the broker's fill details (notably the fee that TCA sums)
+                # into raw while keeping the placement reference/trigger fields.
+                filled_raw = dict(order.raw or {})
+                for key in (
+                    "status", "filled_quantity", "avg_fill_price", "reason", "fee",
+                    "market_price", "filled_at",
+                ):
+                    if upd.get(key) is not None:
+                        filled_raw[key] = upd[key]
+                order.raw = filled_raw
+                result = OrderResult(
+                    "filled", order.symbol, order.side, order.quantity,
+                    filled_quantity=order.filled_quantity, avg_fill_price=order.avg_fill_price,
+                    broker_order_id=order.broker_order_id, raw=dict(upd),
+                )
+                pnl, closed_qty = await self._apply_fill(
+                    db, user, order.symbol, order.side, result, order.asset_class or "stock"
+                )
+                if closed_qty > 1e-9:
+                    await record_trade_result(db, pnl)
+                db.add(
+                    AuditLog(
+                        user_id=user.id,
+                        action="order_filled_resting",
+                        resource="order",
+                        resource_id=str(order.id),
+                        details={"symbol": order.symbol, "side": order.side, "order_type": order.order_type,
+                                 "filled": order.filled_quantity, "avg_fill_price": order.avg_fill_price,
+                                 "broker": self.broker.name},
+                    )
+                )
+                _record_order_metric(self.broker.name, "filled")
+                applied.append(
+                    {
+                        "order_id": str(order.id),
+                        "status": "filled",
+                        "filled_quantity": order.filled_quantity,
+                        "avg_fill_price": order.avg_fill_price,
+                    }
+                )
+            if applied:
+                await db.commit()
+            return applied
 
     async def _apply_fill(
         self, db: AsyncSession, user: User, symbol: str, side: str, result: OrderResult, asset_class: str

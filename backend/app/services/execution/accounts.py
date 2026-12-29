@@ -291,8 +291,8 @@ def demo_summary() -> Dict[str, Any]:
         "starting_cash": float(settings.DEFAULT_ACCOUNT_SIZE),
         "description": (
             "Built-in paper broker with virtual cash. No real money, no deposits; fills use public quotes "
-            "with modeled slippage and commission. Demo fills and positions live in memory and reset when "
-            "the API restarts."
+            "with modeled slippage and commission. Per-user Demo cash, positions and resting orders are "
+            "saved in a local JSON file so they survive API restarts (still simulated only — never real money)."
         ),
     }
 

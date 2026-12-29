@@ -118,6 +118,13 @@ export const apiHelpers = {
     params?: any;
   }) => api.post('/backtest/run', data),
   getBacktestResult: (backtestId: string) => api.get(`/backtest/result/${backtestId}`),
+  getBacktestCatalog: () => api.get('/backtest/catalog'),
+  runAdvancedBacktest: (data: import('../types/backtest').AdvancedBacktestRequest) =>
+    api.post('/backtest/advanced', data, { timeout: 180000 }),
+  runWalkForward: (data: import('../types/backtest').WalkForwardRequest) =>
+    api.post('/backtest/walk-forward', data, { timeout: 180000 }),
+  optimizeBacktest: (data: import('../types/backtest').OptimizeRequest) =>
+    api.post('/backtest/optimize', data, { timeout: 300000 }),
 
   // Sentiment
   analyzeSentiment: (asset: string, text: string, source: string = 'user_input') =>
@@ -197,8 +204,10 @@ export const apiHelpers = {
     side: 'buy' | 'sell';
     quantity: number;
     asset_class?: string;
-    order_type?: 'market' | 'limit';
+    order_type?: 'market' | 'limit' | 'stop' | 'stop_limit' | 'trailing_stop';
     limit_price?: number;
+    stop_price?: number;
+    trail_percent?: number;
     is_agent?: boolean;
     confidence?: number;
   }) => api.post('/execution/preview', data),
@@ -209,14 +218,22 @@ export const apiHelpers = {
     side: 'buy' | 'sell';
     quantity: number;
     asset_class?: string;
-    order_type?: 'market' | 'limit';
+    order_type?: 'market' | 'limit' | 'stop' | 'stop_limit' | 'trailing_stop';
     limit_price?: number;
+    stop_price?: number;
+    trail_percent?: number;
     enforce_risk?: boolean;
     confirm?: boolean;
     client_order_id?: string;
   }) => api.post('/execution/order', data),
   listOrders: () => api.get('/execution/orders'),
   cancelOrder: (orderId: string) => api.delete(`/execution/order/${orderId}`),
+
+  // Paper execution algorithms (TWAP / VWAP — Demo account only) and TCA
+  listAlgos: () => api.get('/execution/algos'),
+  createAlgo: (data: import('../types/execution').CreateAlgoRequest) => api.post('/execution/algos', data),
+  cancelAlgo: (algoId: string) => api.delete(`/execution/algos/${encodeURIComponent(algoId)}`),
+  executionTca: (limit = 200) => api.get('/execution/tca', { params: { limit } }),
 
   // Autonomous Desk — multi-market PAPER trading with a configurable AI council
   getDeskState: () => api.get('/desk/state'),

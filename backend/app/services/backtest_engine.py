@@ -54,29 +54,36 @@ def _positions(feats: pd.DataFrame, strategy: str, params: Dict[str, Any], long_
     if strategy == "buy_hold":
         pos = pd.Series(1.0, index=feats.index)
     elif strategy == "ma_cross":
-        fast = int(params.get("fast", 20))
-        slow = int(params.get("slow", 50))
+        fast = max(1, min(int(params.get("fast", 20)), 500))
+        slow = max(2, min(int(params.get("slow", 50)), 500))
+        if fast >= slow:
+            slow = fast + 1
         f = feats["close"].rolling(fast, min_periods=fast).mean()
         s = feats["close"].rolling(slow, min_periods=slow).mean()
         pos = pd.Series(0.0, index=feats.index)
         pos[f > s] = 1.0
         pos[f < s] = -1.0
     elif strategy == "momentum":
-        lookback = int(params.get("lookback", 20))
+        lookback = max(2, min(int(params.get("lookback", 20)), 250))
         mom = feats["close"].pct_change(lookback)
         pos = np.sign(mom).fillna(0.0)
     elif strategy == "mean_reversion":
         z = feats.get("zscore_20")
+        z_entry = max(0.1, min(float(params.get("z_entry", 1.0)), 5.0))
         pos = pd.Series(0.0, index=feats.index)
         if z is not None:
-            pos[z < -1.0] = 1.0
-            pos[z > 1.0] = -1.0
+            pos[z < -z_entry] = 1.0
+            pos[z > z_entry] = -1.0
     elif strategy == "breakout":
         pos = pd.Series(0.0, index=feats.index)
         pr = feats.get("pos_in_range_20")
+        upper = max(0.05, min(float(params.get("breakout_upper", 0.85)), 0.95))
+        lower = max(0.05, min(float(params.get("breakout_lower", 0.15)), 0.95))
+        if lower >= upper:
+            lower = max(0.05, upper - 0.1)
         if pr is not None:
-            pos[pr > 0.85] = 1.0
-            pos[pr < 0.15] = -1.0
+            pos[pr > upper] = 1.0
+            pos[pr < lower] = -1.0
     elif strategy in ("ml", "hybrid"):
         probs = _ml_probabilities(feats, params)
         ml_score = (probs * 2.0 - 1.0).reindex(feats.index).fillna(0.0)

@@ -13,9 +13,11 @@ interface TabsProps {
   activeTab?: string;
   onTabChange?: (id: string) => void;
   className?: string;
+  /** Keep every panel mounted and hide inactive ones (preserves panel state). */
+  keepMounted?: boolean;
 }
 
-export function Tabs({ tabs, defaultTab, activeTab, onTabChange, className }: TabsProps) {
+export function Tabs({ tabs, defaultTab, activeTab, onTabChange, className, keepMounted = false }: TabsProps) {
   const [internalTab, setInternalTab] = useState(defaultTab || tabs[0]?.id || '');
   const currentTab = activeTab !== undefined ? activeTab : internalTab;
   const selectTab = (id: string) => {
@@ -47,7 +49,15 @@ export function Tabs({ tabs, defaultTab, activeTab, onTabChange, className }: Ta
           );
         })}
       </div>
-      <div className="pt-4">{tabs.find((t) => t.id === currentTab)?.content}</div>
+      {keepMounted ? (
+        tabs.map((tab) => (
+          <div key={tab.id} role="tabpanel" hidden={currentTab !== tab.id} className="pt-4">
+            {tab.content}
+          </div>
+        ))
+      ) : (
+        <div className="pt-4">{tabs.find((t) => t.id === currentTab)?.content}</div>
+      )}
     </div>
   );
 }

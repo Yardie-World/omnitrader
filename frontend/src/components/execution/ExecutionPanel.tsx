@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, XCircle, ShieldCheck, ShieldAlert, Wallet, Crosshair, Layers3, ReceiptText, Lock } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Clock,
+  Crosshair,
+  Layers3,
+  Lock,
+  ReceiptText,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Wallet,
+  XCircle,
+} from 'lucide-react';
 import { apiHelpers } from '../../lib/api';
 import { errorDetail } from '../../hooks/useLLMProviders';
 import { Card } from '../ui/Card';
@@ -10,7 +21,17 @@ import { Badge } from '../ui/Badge';
 import TiltCard from '../fx/TiltCard';
 import toast from 'react-hot-toast';
 import AccountModePanel from './AccountModePanel';
+import AlgoTradingCard from './AlgoTradingCard';
+import TcaCard from './TcaCard';
 import { useAccountStore, type AccountMode } from '../../stores/accountStore';
+import {
+  ORDER_TYPE_LABELS,
+  type AlgoListResponse,
+  type ExecutionOrderRow,
+  type ExecutionOrderType,
+  type ExecutionSafety,
+  type TcaResponse,
+} from '../../types/execution';
 
 interface Account {
   broker: string;
@@ -48,6 +69,10 @@ const CANCELABLE_STATUSES = new Set([
   'partially_filled',
 ]);
 
+const FALLBACK_ORDER_TYPES: ExecutionOrderType[] = ['market', 'limit'];
+const ALL_ORDER_TYPES: ExecutionOrderType[] = ['market', 'limit', 'stop', 'stop_limit', 'trailing_stop'];
+const DEMO_AUTO_REFRESH_MS = 15_000;
+
 function fmtMoney(value: unknown): string {
   return typeof value === 'number' && Number.isFinite(value)
     ? value.toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -66,11 +91,32 @@ function statusVariant(status: string): 'success' | 'danger' | 'neutral' {
   return 'neutral';
 }
 
+/** Compact trigger description for the orders table's Type / trigger column. */
+function triggerSummary(order: ExecutionOrderRow): string {
+  const parts: string[] = [];
+  if (typeof order.trail_percent === 'number' && Number.isFinite(order.trail_percent)) {
+    parts.push(`trail ${fmtQty(order.trail_percent, 2)}%`);
+    if (typeof order.stop_trigger === 'number' && Number.isFinite(order.stop_trigger)) {
+      parts.push(`level ${fmtQty(order.stop_trigger, 6)}`);
+    }
+  } else {
+    if (typeof order.stop_price === 'number' && Number.isFinite(order.stop_price)) {
+      parts.push(`stop ${fmtQty(order.stop_price, 6)}`);
+    }
+    if (typeof order.limit_price === 'number' && Number.isFinite(order.limit_price)) {
+      parts.push(`limit ${fmtQty(order.limit_price, 6)}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : '—';
+}
+
 export default function ExecutionPanel() {
   const [account, setAccount] = useState<Account | null>(null);
   const [positions, setPositions] = useState<any[]>([]);
-  const [orders, setOrders] = useState<any[]>([]);
-  const [safety, setSafety] = useState<any>(null);
+  const [orders, setOrders] = useState<ExecutionOrderRow[]>([]);
+  const [safety, setSafety] = useState<ExecutionSafety | null>(null);
+  const [algosData, setAlgosData] = useState<AlgoListResponse | null>(null);
+  const [tcaData, setTcaData] = useState<TcaResponse | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -79,6 +125,10 @@ export default function ExecutionPanel() {
   const [assetClass, setAssetClass] = useState<AssetClass>('stock');
   const [quantityInput, setQuantityInput] = useState('1');
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
+  const [orderType, setOrderType] = useState<ExecutionOrderType>('market');
+  const [limitPriceInput, setLimitPriceInput] = useState('');
+  const [stopPriceInput, setStopPriceInput] = useState('');
+  const [trailPercentInput, setTrailPercentInput] = useState('');
   const [busy, setBusy] = useState<'preview' | 'submit' | null>(null);
   const [preview, setPreview] = useState<any>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -98,29 +148,93 @@ export default function ExecutionPanel() {
   const realLocked = mode === 'real' && !realReady;
   const realActive = mode === 'real' && realReady;
   const accountLocked = realLocked || !!account?.locked;
+  const demoActive = mode === 'demo' && !accountLocked;
 
   const quantity = Number(quantityInput);
   const cleanSymbol = symbol.trim().toUpperCase();
   const symbolValid = SYMBOL_RE.test(cleanSymbol);
   const quantityValid = Number.isFinite(quantity) && quantity > 0;
-  const inputsValid = symbolValid && quantityValid;
   const activeClass = ASSET_CLASSES.find((c) => c.value === assetClass) ?? ASSET_CLASSES[0];
+
+  // Demo allows paper-simulated advanced order types; Real is limited to the
+  // basic live order types. Fall back to market/limit until /safety responds.
+  const paperOrderTypes = safety?.order_types?.paper;
+  const liveOrderTypes = safety?.order_types?.live;
+  const allowedOrderTypes = useMemo<ExecutionOrderType[]>(() => {
+    const serverList = mode === 'real' ? liveOrderTypes : paperOrderTypes;
+    if (Array.isArray(serverList)) {
+      const filtered = serverList.filter((item): item is ExecutionOrderType =>
+        (ALL_ORDER_TYPES as string[]).includes(item),
+      );
+      if (filtered.length > 0) return filtered;
+    }
+    return FALLBACK_ORDER_TYPES;
+  }, [mode, paperOrderTypes, liveOrderTypes]);
+
+  const needsLimit = orderType === 'limit' || orderType === 'stop_limit';
+  const needsStop = orderType === 'stop' || orderType === 'stop_limit';
+  const needsTrail = orderType === 'trailing_stop';
+
+  const parsedLimit = Number(limitPriceInput.trim());
+  const limitPriceValid =
+    !needsLimit || (limitPriceInput.trim() !== '' && Number.isFinite(parsedLimit) && parsedLimit > 0);
+  const parsedStop = Number(stopPriceInput.trim());
+  const stopPriceValid =
+    !needsStop || (stopPriceInput.trim() !== '' && Number.isFinite(parsedStop) && parsedStop > 0);
+  const parsedTrail = Number(trailPercentInput.trim());
+  const trailPercentValid =
+    !needsTrail ||
+    (trailPercentInput.trim() !== '' && Number.isFinite(parsedTrail) && parsedTrail > 0 && parsedTrail <= 50);
+
+  const orderParamsError =
+    needsLimit && !limitPriceValid
+      ? 'Limit price must be greater than 0.'
+      : needsStop && !stopPriceValid
+        ? 'Stop price must be greater than 0.'
+        : needsTrail && !trailPercentValid
+          ? 'Trail percent must be greater than 0 and at most 50.'
+          : null;
+  const inputsValid = symbolValid && quantityValid && orderParamsError === null;
+
+  const buildOrderExtras = (): {
+    order_type: ExecutionOrderType;
+    limit_price?: number;
+    stop_price?: number;
+    trail_percent?: number;
+  } => {
+    const extras: {
+      order_type: ExecutionOrderType;
+      limit_price?: number;
+      stop_price?: number;
+      trail_percent?: number;
+    } = { order_type: orderType };
+    if (needsLimit) extras.limit_price = parsedLimit;
+    if (needsStop) extras.stop_price = parsedStop;
+    if (needsTrail) extras.trail_percent = parsedTrail;
+    return extras;
+  };
 
   const refresh = useCallback(async (manual = false) => {
     const seq = ++refreshSeq.current;
     if (manual) setRefreshing(true);
     try {
-      const [acct, pos, ords, saf] = await Promise.all([
+      // Algos and TCA are auxiliary: a failure there must not blank the
+      // account/ticket state or wipe previously loaded figures (.catch -> null).
+      const [acct, pos, ords, saf, algosRes, tcaRes] = await Promise.all([
         apiHelpers.executionAccount(),
         apiHelpers.executionPositions(),
         apiHelpers.listOrders(),
         apiHelpers.executionSafety(),
+        apiHelpers.listAlgos().catch(() => null),
+        apiHelpers.executionTca(200).catch(() => null),
       ]);
       if (!mountedRef.current || seq !== refreshSeq.current) return;
       setAccount(acct.data);
       setPositions(Array.isArray(pos.data) ? pos.data : []);
-      setOrders(Array.isArray(ords.data) ? ords.data : []);
+      setOrders(Array.isArray(ords.data) ? (ords.data as ExecutionOrderRow[]) : []);
       setSafety(saf.data);
+      if (algosRes) setAlgosData(algosRes.data as AlgoListResponse);
+      if (tcaRes) setTcaData(tcaRes.data as TcaResponse);
       setLoadError(null);
     } catch (err) {
       if (!mountedRef.current || seq !== refreshSeq.current) return;
@@ -150,12 +264,31 @@ export default function ExecutionPanel() {
     void fetchModeInfo();
   }, [fetchModeInfo]);
 
-  // A confirmation or preview belongs to one account mode only.
+  // A confirmation, preview and algo/TCA snapshot belong to one account mode only.
   useEffect(() => {
     setConfirmLive(false);
     setPreview(null);
     setPreviewError(null);
+    setAlgosData(null);
+    setTcaData(null);
   }, [mode]);
+
+  // If the selected order type is not valid for the active account mode
+  // (e.g. switching Demo -> Real while a trailing stop is selected), reset it.
+  useEffect(() => {
+    if (!allowedOrderTypes.includes(orderType)) setOrderType('market');
+  }, [allowedOrderTypes, orderType]);
+
+  // Paper state changes without user action (resting orders trigger, algo
+  // slices execute, simulated fills age), so poll every 15s on Demo while the
+  // tab is visible. Real accounts and hidden tabs are never auto-polled.
+  useEffect(() => {
+    if (mode !== 'demo') return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh();
+    }, DEMO_AUTO_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [mode, refresh]);
 
   const switchAccount = async (next: AccountMode) => {
     if (next === mode || switchingMode) return;
@@ -181,12 +314,21 @@ export default function ExecutionPanel() {
   };
 
   // A preview only describes the exact order it was computed for. Any edit to
-  // the form invalidates it so a stale "WOULD PASS" can never be read as
-  // approval for a different symbol/size.
+  // the form (including order type and trigger prices) invalidates it so a
+  // stale "WOULD PASS" can never be read as approval for a different order.
   useEffect(() => {
     setPreview(null);
     setPreviewError(null);
-  }, [cleanSymbol, side, quantityInput, assetClass]);
+  }, [
+    cleanSymbol,
+    side,
+    quantityInput,
+    assetClass,
+    orderType,
+    limitPriceInput,
+    stopPriceInput,
+    trailPercentInput,
+  ]);
 
   const changeAssetClass = (next: AssetClass) => {
     const previousDefault = ASSET_CLASSES.find((c) => c.value === assetClass)?.placeholder;
@@ -211,6 +353,10 @@ export default function ExecutionPanel() {
       toast.error('Quantity must be a positive number.');
       return;
     }
+    if (orderParamsError) {
+      toast.error(orderParamsError);
+      return;
+    }
     setBusy('preview');
     setPreviewError(null);
     try {
@@ -219,6 +365,7 @@ export default function ExecutionPanel() {
         side,
         quantity,
         asset_class: assetClass,
+        ...buildOrderExtras(),
       });
       setPreview(res.data);
     } catch (err) {
@@ -244,6 +391,10 @@ export default function ExecutionPanel() {
       toast.error('Quantity must be a positive number.');
       return;
     }
+    if (orderParamsError) {
+      toast.error(orderParamsError);
+      return;
+    }
     if (safety?.kill_switch) {
       toast.error('Kill switch is active — no orders allowed.');
       return;
@@ -259,11 +410,14 @@ export default function ExecutionPanel() {
         side,
         quantity,
         asset_class: assetClass,
+        ...buildOrderExtras(),
         confirm: realActive ? confirmLive : false,
         client_order_id: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       });
       toast.success(
-        `${side.toUpperCase()} ${quantity} ${cleanSymbol} → ${res.data.status}${realActive ? ' (LIVE)' : ' (demo)'}`,
+        `${side.toUpperCase()} ${quantity} ${cleanSymbol} (${ORDER_TYPE_LABELS[orderType] ?? orderType}) → ${
+          res.data.status
+        }${realActive ? ' (LIVE)' : ' (demo)'}`,
       );
       setPreview(null);
       setPreviewError(null);
@@ -348,20 +502,29 @@ export default function ExecutionPanel() {
             <ShieldAlert size={13} aria-hidden="true" /> {safety.kill_reason || 'kill switch engaged'}
           </span>
         )}
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          loading={refreshing}
-          onClick={() => {
-            void refresh(true);
-            void fetchModeInfo();
-          }}
-          className="ml-auto"
-          aria-label="Refresh account, positions and orders"
-        >
-          <RefreshCw size={13} aria-hidden="true" /> Refresh
-        </Button>
+        <div className="ml-auto flex items-center gap-2.5">
+          {mode === 'demo' && (
+            <span
+              className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-gray-500"
+              title="Demo account state (orders, positions, algos, TCA) auto-refreshes every 15 seconds while this tab is visible"
+            >
+              <Clock size={11} aria-hidden="true" /> auto-refresh 15s
+            </span>
+          )}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={refreshing}
+            onClick={() => {
+              void refresh(true);
+              void fetchModeInfo();
+            }}
+            aria-label="Refresh account, positions, orders, algos and TCA"
+          >
+            <RefreshCw size={13} aria-hidden="true" /> Refresh
+          </Button>
+        </div>
       </div>
 
       {loadError && (
@@ -546,9 +709,126 @@ export default function ExecutionPanel() {
               inputMode="decimal"
               onChange={(e) => setQuantityInput(e.target.value)}
             />
-            {!inputsValid && (symbol.length > 0 || quantityInput.length > 0) && (
+
+            <div>
+              <label htmlFor="exec-order-type" className="mb-1.5 block font-mono text-[10px] font-medium uppercase tracking-[0.14em] text-gray-400">
+                Order type
+              </label>
+              <Select
+                id="exec-order-type"
+                value={orderType}
+                onChange={(e) => setOrderType(e.target.value as ExecutionOrderType)}
+              >
+                {allowedOrderTypes.map((t) => (
+                  <option key={t} value={t}>
+                    {ORDER_TYPE_LABELS[t] ?? t}
+                  </option>
+                ))}
+              </Select>
+              {mode === 'real' && (
+                <p className="mt-1 text-[10px] leading-snug text-gray-500">
+                  Real account orders support market and limit only. Stop, stop-limit and trailing-stop orders are Demo
+                  (paper) only.
+                </p>
+              )}
+            </div>
+
+            {orderType === 'limit' && (
+              <div>
+                <Input
+                  label="Limit price"
+                  type="number"
+                  min={0.0001}
+                  step="any"
+                  inputMode="decimal"
+                  value={limitPriceInput}
+                  onChange={(e) => setLimitPriceInput(e.target.value)}
+                  placeholder="0.00"
+                />
+                {mode === 'demo' && (
+                  <p className="mt-1 text-[10px] leading-snug text-gray-500">
+                    Rests until the market is at or better than your limit; fills at the limit.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {orderType === 'stop' && (
+              <div>
+                <Input
+                  label="Stop price (trigger)"
+                  type="number"
+                  min={0.0001}
+                  step="any"
+                  inputMode="decimal"
+                  value={stopPriceInput}
+                  onChange={(e) => setStopPriceInput(e.target.value)}
+                  placeholder="0.00"
+                />
+                <p className="mt-1 text-[10px] leading-snug text-gray-500">
+                  Rests until the market trades through the stop, then fills at market with slippage (paper-simulated).
+                </p>
+              </div>
+            )}
+
+            {orderType === 'stop_limit' && (
+              <div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Input
+                    label="Stop trigger"
+                    type="number"
+                    min={0.0001}
+                    step="any"
+                    inputMode="decimal"
+                    value={stopPriceInput}
+                    onChange={(e) => setStopPriceInput(e.target.value)}
+                    placeholder="0.00"
+                  />
+                  <Input
+                    label="Limit price"
+                    type="number"
+                    min={0.0001}
+                    step="any"
+                    inputMode="decimal"
+                    value={limitPriceInput}
+                    onChange={(e) => setLimitPriceInput(e.target.value)}
+                    placeholder="0.00"
+                  />
+                </div>
+                <p className="mt-1 text-[10px] leading-snug text-gray-500">
+                  The stop triggers a limit order; it fills if the limit is marketable, otherwise it rests as a limit
+                  (paper-simulated).
+                </p>
+              </div>
+            )}
+
+            {orderType === 'trailing_stop' && (
+              <div>
+                <Input
+                  label="Trail percent (%)"
+                  type="number"
+                  min={0.01}
+                  max={50}
+                  step="0.1"
+                  inputMode="decimal"
+                  value={trailPercentInput}
+                  onChange={(e) => setTrailPercentInput(e.target.value)}
+                  placeholder="e.g. 3"
+                />
+                <p className="mt-1 text-[10px] leading-snug text-gray-500">
+                  Between 0 (exclusive) and 50%. The stop level ratchets with the best price after entry and fills at
+                  market when crossed (paper-simulated).
+                </p>
+              </div>
+            )}
+
+            {!inputsValid && (symbol.length > 0 || quantityInput.length > 0 || orderParamsError !== null) && (
               <p className="text-xs text-warning" role="status">
-                {!symbolValid ? 'Symbol must be 1–20 chars: letters, digits, . / = -' : 'Quantity must be greater than 0.'}
+                {!symbolValid
+                  ? 'Symbol must be 1–20 chars: letters, digits, . / = -'
+                  : !quantityValid
+                    ? 'Quantity must be greater than 0.'
+                    : orderParamsError}
               </p>
             )}
 
@@ -618,7 +898,11 @@ export default function ExecutionPanel() {
                 </div>
                 {preview.metrics && (
                   <div className="font-mono text-[11px] text-gray-400">
-                    notional ${fmtMoney(preview.metrics.notional)} · exposure {fmtQty(preview.metrics.exposure_pct, 3)}% ·
+                    {ORDER_TYPE_LABELS[orderType] ?? orderType}
+                    {needsLimit ? ` @ ${fmtQty(parsedLimit, 6)}` : ''}
+                    {needsStop ? ` · stop ${fmtQty(parsedStop, 6)}` : ''}
+                    {needsTrail ? ` · trail ${fmtQty(parsedTrail, 2)}%` : ''}
+                    {' · '}notional ${fmtMoney(preview.metrics.notional)} · exposure {fmtQty(preview.metrics.exposure_pct, 3)}% ·
                     daily P&amp;L {fmtQty(preview.metrics.daily_pnl_pct, 3)}% · drawdown {fmtQty(preview.metrics.drawdown_pct, 3)}%
                   </div>
                 )}
@@ -690,19 +974,63 @@ export default function ExecutionPanel() {
         </Card>
       </div>
 
+      {demoActive ? (
+        <AlgoTradingCard
+          symbol={symbol}
+          side={side}
+          quantityInput={quantityInput}
+          assetClass={assetClass}
+          data={algosData}
+          loaded={loaded}
+          killSwitch={Boolean(safety?.kill_switch)}
+          rateLimit={safety?.limits?.max_orders_per_minute ?? null}
+          onChanged={() => refresh()}
+        />
+      ) : (
+        <Card
+          title="Execution algorithms · TWAP / VWAP"
+          right={
+            <div className="flex items-center gap-2">
+              <Badge variant="info">
+                <Lock size={11} aria-hidden="true" /> Demo (paper) only
+              </Badge>
+              <Layers3 size={15} className="text-gray-500" aria-hidden="true" />
+            </div>
+          }
+        >
+          <div className="flex items-start gap-3 rounded-xl border border-border/60 bg-base/30 p-3.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-elevated/50 text-gray-500">
+              <Lock size={16} aria-hidden="true" />
+            </span>
+            <div>
+              <div className="text-sm font-medium text-gray-200">Algo execution is a Demo-only feature</div>
+              <p className="mt-1 text-xs leading-relaxed text-gray-500">
+                TWAP/VWAP schedules slice an order over time and submit each slice as a simulated paper order through
+                the full safety guard. They are available only on the active Demo (paper) account — switch to Demo to
+                use them.
+                {realActive ? ' Real account orders are limited to market and limit.' : ''}
+              </p>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      <TcaCard data={tcaData} loaded={loaded} mode={mode} />
+
       <Card
         title={mode === 'real' ? 'Real account orders' : 'Demo account orders'}
         right={<ReceiptText size={15} className={realActive ? 'text-danger' : 'text-accent'} aria-hidden="true" />}
       >
         <div className="overflow-x-auto">
           <table className="table-holo w-full text-xs font-mono">
-            <caption className="sr-only">Recent demo or real orders with account, status and cancel action</caption>
+            <caption className="sr-only">Recent demo or real orders with type, trigger, status and cancel action</caption>
             <thead>
               <tr>
                 <th scope="col" className="p-2 text-left font-semibold">Time</th>
                 <th scope="col" className="p-2 text-left font-semibold">Account</th>
                 <th scope="col" className="p-2 text-left font-semibold">Symbol</th>
                 <th scope="col" className="p-2 text-left font-semibold">Side</th>
+                <th scope="col" className="p-2 text-left font-semibold">Type / trigger</th>
                 <th scope="col" className="p-2 text-right font-semibold">Qty</th>
                 <th scope="col" className="p-2 text-right font-semibold">Fill</th>
                 <th scope="col" className="p-2 text-left font-semibold">Status</th>
@@ -713,7 +1041,7 @@ export default function ExecutionPanel() {
             <tbody>
               {orders.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="p-6 text-center text-gray-500">
+                  <td colSpan={10} className="p-6 text-center text-gray-500">
                     {loaded
                       ? accountLocked
                         ? 'No real orders — the real account is locked'
@@ -734,6 +1062,15 @@ export default function ExecutionPanel() {
                   </td>
                   <td className="p-2 font-semibold text-gray-100">{o.symbol}</td>
                   <td className={`p-2 font-semibold ${o.side === 'buy' ? 'text-accent' : 'text-danger'}`}>{o.side}</td>
+                  <td className="p-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-gray-200">
+                        {ORDER_TYPE_LABELS[o.order_type || 'market'] ?? (o.order_type || 'market')}
+                      </span>
+                      {o.triggered && <Badge variant="warning">triggered</Badge>}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-gray-500">{triggerSummary(o)}</div>
+                  </td>
                   <td className="p-2 text-right">{fmtQty(o.quantity, 6)}</td>
                   <td className="p-2 text-right">{fmtQty(o.avg_fill_price, 6)}</td>
                   <td className="p-2">

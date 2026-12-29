@@ -1,8 +1,11 @@
 # OmniTrader AI
 
 **A unified, self-contained AI trading terminal** — multi-sleeve signal engine,
-risk-controlled backtesting, a multi-agent registry and a live trading surface,
-wired end-to-end through FastAPI + React.
+event-driven backtesting with Strategy Lab, walk-forward, untouched-holdout
+optimization and robustness analytics, a multi-agent registry, and a paper-first
+execution desk (advanced order types, TWAP/VWAP algos, transaction-cost
+analysis) with a triple-locked live path — wired end-to-end through FastAPI +
+React.
 
 > **This is one coherent, runnable system.** It boots on a local SQLite database
 > with zero external services and produces real, reproducible results. Heavy
@@ -16,7 +19,15 @@ wired end-to-end through FastAPI + React.
 > plus an exact acknowledgement phrase). Every order passes a persistent safety
 > guard (kill switch, hard caps, circuit breakers, synthetic/stale-data block,
 > symbol allowlist). Use `POST /api/execution/preview` to test with real keys
-> without risking capital.
+> without risking capital. Stop, stop-limit and trailing-stop order types and
+> the TWAP/VWAP execution algorithms are **Demo (paper) only** — the Real
+> account path accepts market and limit orders only.
+
+> 📌 **Paper first, no promises.** Demo fills are simulated (with commission,
+> slippage and trigger modelling), backtests are historical simulations, and
+> Monte Carlo / optimizer statistics are distributions of what *could* have
+> happened — not forecasts. Nothing here guarantees profit or is investment
+> advice. Past performance does not predict future results.
 
 ---
 
@@ -52,6 +63,30 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   - `backtest_engine.py` — vectorized backtester with commission + slippage and
     **anchored walk-forward** with out-of-sample scoring; strategies include
     `hybrid` (technical + ML), `ensemble`, `ml`, momentum, MA-cross, breakout.
+  - `advanced_backtest.py` — **event-driven backtester**: signals at bar *t*
+    close execute at bar *t+1* open (no look-ahead); per-side commission,
+    slippage, half-spread, square-root market impact and an optional
+    participation cap; intrabar stop-loss, trailing stop, take-profit and time
+    stops (stop assumed first when a bar touches both stop and target);
+    signal / fixed-fraction / volatility-target / risk-per-trade / fractional
+    Kelly sizing; drawdown circuit breaker, cooldown, max position cap, long-only
+    or full short support; closed-trade ledger, equity/drawdown series,
+    benchmark-relative metrics, monthly returns and Monte Carlo.
+  - `strategy_rules.py` — **Strategy Lab rule DSL**: a structured, whitelisted
+    JSON rule set (no `eval` / arbitrary code) with 33 indicators, 6 operators
+    (`>`, `>=`, `<`, `<=`, `crosses above/below`), up to 24 nested AND/OR/NOT
+    conditions, optional short entry/exit, validation errors for unknown
+    indicators/operators, and a human-readable description of the rules.
+  - `robustness.py` — deterministic **Monte Carlo** bootstrap of strategy
+    returns (path dispersion, percentiles, drawdown-limit breach probability)
+    and the **Deflated Sharpe Ratio** (multiple-testing adjustment for the
+    number of trials).
+  - `backtest_optimizer.py` — **parameter optimizer**: bounded grid search
+    scored on an in-sample window only; the winning candidate is evaluated
+    **once on the untouched chronological holdout**; also scores the top-k
+    in-sample candidates out-of-sample so overfitting is visible; reports the
+    holdout Deflated Sharpe and a Monte Carlo bootstrap of the holdout returns.
+    Typical limits: ≤36 candidates, ≥300 bars.
   - `analytics.py` — Sharpe/Sortino/Calmar/CAGR/drawdown/win-rate/profit-factor.
   - `risk_manager.py` — position sizing, concentration & leverage limits,
     daily-loss kill switch. `risk_advanced.py` — VaR/CVaR, correlation, HHI.
@@ -59,6 +94,18 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
     (stocks/crypto), `CCXTBroker` (crypto), `OandaBroker` (forex/CFD),
     `DerivBroker` (WS synthetics), plus an `OrderManager` with risk gating,
     order-lifecycle polling and DB persistence of orders/positions/trades.
+    `PaperBroker` models **market, limit, stop, stop-limit and trailing-stop**
+    orders (resting orders are re-evaluated on quote sweeps; trailing levels
+    ratchet favourably; stop-limit converts to a limit on trigger) — the
+    advanced types are restricted to the **Demo/paper** account; the Real
+    account path keeps market and limit only. `execution/algos.py` implements
+    **TWAP** (equal slices) and **VWAP** (U-shaped volume profile) **paper**
+    execution schedules: each child order goes through the full `OrderManager`
+    safety guard, rate-limit rejections are retried with backoff, other
+    rejections halt the algo, and algos can be listed or canceled.
+    `GET /api/execution/tca` provides **transaction-cost analysis**:
+    implementation shortfall in bps and dollars versus the placement reference
+    price, coverage, fees, all-in cost, and breakdowns by order type.
   - `llm_client.py` + `llm_providers.py` + `provider_secrets.py` — **AI provider
     registry for any API key**: any OpenAI-compatible endpoint (OpenAI,
     OpenRouter, Token Harbor, Groq, DeepSeek, Google, Mistral, Together,
@@ -97,11 +144,27 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
 
 ### Frontend (React 18 · Vite · TypeScript · Tailwind · Zustand · React Query)
 - Dashboard (metrics, performance, agent status), **Signals scanner + ML
-  precision panel**, **Execution & Orders** page, Markets, Agents fleet,
-  Backtest builder + **equity-curve/walk-forward results**, Sentiment,
-  Portfolio, Settings — with auth flow and typed API client. Settings →
-  **AI Providers** manages any number of endpoints (preset picker + fully
-  custom, test connection, fetch models, set default).
+  precision panel**, **Execution & Orders** desk, Markets, Agents fleet,
+  **Backtesting suite** (Simulator, Strategy Lab, Optimizer, Results),
+  Sentiment, Portfolio, Settings — with auth flow and typed API client.
+  Settings → **AI Providers** manages any number of endpoints (preset picker +
+  fully custom, test connection, fetch models, set default).
+- **Backtesting suite**: the Simulator exposes every advanced-engine input
+  (costs, exits, sizing, risk controls, shorting, Monte Carlo) with presets and
+  shared validation; **Strategy Lab** builds AND/OR/NOT rule trees from the
+  catalog's whitelisted indicators and operators with live descriptions;
+  **Optimizer** runs grid search, shows the in-sample leaderboard, untouched
+  holdout result, top-k out-of-sample comparison, Deflated Sharpe and Monte
+  Carlo; **Results** renders the equity curve, drawdown, monthly-return
+  heatmap, trade ledger, cost breakdown, risk events and Monte Carlo fan chart.
+- **Execution desk**: Demo/Real account switch with activation checklist, a
+  ticket supporting the account mode's allowed order types (Demo: market,
+  limit, stop, stop-limit, trailing stop; Real: market, limit) with conditional
+  trigger inputs, preview/guard status, confirmation for live orders, a
+  Demo-only TWAP/VWAP algo card with slice progress and cancel, a TCA card
+  (shortfall tiles, by-order-type table, recent covered fills) and an orders
+  table with type/trigger details (trailing-stop live level, triggered badge).
+  Demo state auto-refreshes every 15 s while the tab is visible.
 - **Chart Terminal** (`/chart`): a TradingView-style workspace built in-app on
   Apache-2.0 `lightweight-charts` plus our own canvas overlay — 40+ indicators,
   19 drawing tools (incl. Fib extension/channel, pitchfork, freehand brush and
@@ -126,7 +189,7 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   health checks, Makefile, TLS script.
 
 ### Tested
-`256` backend tests (engine determinism, no-look-ahead, causal features, risk
+`878` backend tests (engine determinism, no-look-ahead, causal features, risk
 limits, optimizer weights, ML pipeline, all broker adapters, LLM client + AI
 provider registry (encryption at rest, key redaction, SSRF rules, CRUD,
 ownership isolation, test/probe, agent review), credential storage (masking,
@@ -134,9 +197,15 @@ whitelist, control-character rejection, atomic .env writes, hot reload), keyed
 market-data clients (Twelve Data / Alpaca / Massive-Polygon / Alpha Vantage /
 Tiingo / Finnhub request shapes + payload validation with mock HTTP), the
 official-policy feed chain, rate limiting, **trading-safety guards**,
-symbol-injection defenses, full API smoke + agent lifecycle + execution +
-backtest + chart workspace (prev-close semantics, global feed chain,
-multi-exchange CCXT, screener caching, CORS-on-429).
+symbol-injection defenses, **Strategy Lab DSL validation and evaluation**,
+**event-driven backtester mechanics** (next-open fills, costs, stops, sizing,
+shorting, drawdown breaker), **walk-forward / holdout optimizer and Deflated
+Sharpe / Monte Carlo robustness**, **paper order triggers** (stop, stop-limit,
+trailing stop), **TWAP/VWAP algo scheduling, retries, cancellation and
+Demo-only enforcement**, **TCA shortfall math**, symbol-injection defenses,
+full API smoke + agent lifecycle + execution + backtest + chart workspace
+(prev-close semantics, global feed chain, multi-exchange CCXT, screener
+caching, CORS-on-429).
 Run with `make test-backend`.
 
 > **Integration guide:** [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) ·
@@ -271,6 +340,61 @@ every prediction is genuinely out-of-sample.
 
 ---
 
+## Premium research & execution
+
+### Backtesting suite
+- **Simulator** — full control over the event-driven engine: fee/slippage/
+  spread/impact bps, max participation, stop-loss / trailing-stop / take-profit
+  / time stops, sizing mode (signal, fixed fraction, vol target, risk per
+  trade, fractional Kelly), max position, drawdown circuit breaker, cooldown,
+  long-only or shorts, and Monte Carlo path count/seed. Output includes equity
+  and drawdown curves, closed-trade ledger, monthly returns, cost breakdown,
+  benchmark-relative metrics and risk events.
+- **Strategy Lab** — compose long/short entry and exit rules from whitelisted
+  indicators with AND/OR/NOT groups (e.g. `close > sma_200`, `rsi_14 < 45`,
+  `close crosses above sma_50`). Rules are validated server-side; unknown
+  indicators, operators, bad nesting or exceeding the condition limit return a
+  400 — no code is evaluated. Runs through the same event-driven engine and
+  returns a readable rule description.
+- **Optimizer** — choose a strategy, objective (Sharpe, Sortino, Calmar,
+  profit factor, total return, CAGR), in-sample fraction and parameter grid
+  (bounded candidate count). Candidates are scored **in-sample only**; the
+  winner is then evaluated **once on the untouched chronological holdout**.
+  The top-k in-sample candidates are also scored out-of-sample so overfitting
+  is visible. Results report the holdout Sharpe **deflated for the number of
+  trials** (Deflated Sharpe probability) and a **Monte Carlo** bootstrap of
+  the holdout returns (paths + seed reported for reproducibility), plus
+  rank-adjusted comparisons and warnings.
+- **Walk-forward** — anchored folds with in-sample threshold selection and
+  out-of-sample scoring.
+
+These are historical simulations and statistical summaries, not predictions.
+Optimizer and Monte Carlo outputs describe what *could* have happened under
+the tested assumptions; they do not guarantee future returns.
+
+### Execution desk (paper-first)
+- **Advanced order types** — `stop`, `stop_limit` and `trailing_stop` are
+  simulated by `PaperBroker` for **Demo/paper accounts only**: resting orders
+  are re-evaluated on quote sweeps, stops trigger at market (gap-aware) with
+  slippage, stop-limits become limit orders on trigger, and trailing stops
+  ratchet their stop level in the favourable direction. The **Real** account
+  ticket offers only `market` and `limit` and the server rejects advanced
+  types on the live path.
+- **TWAP / VWAP paper algos** — split a parent order into equal-time slices
+  (TWAP: equal size; VWAP: U-shaped volume profile) over a chosen duration.
+  Every child goes through the normal `OrderManager` safety guard and appears
+  in the orders table; rate-limit / daily-limit rejections are retried with a
+  15 s backoff, other rejections halt the algo, and running algos can be
+  canceled. Available only on the active Demo account.
+- **Transaction-cost analysis (TCA)** — for filled orders, compares the fill
+  price with the reference price captured at placement: notional-weighted and
+  median shortfall in bps, 90th percentile, best/worst, dollar shortfall cost,
+  fees, all-in bps, coverage (uncovered fills reported separately), a
+  breakdown by order type and the most recent covered fills. Demo TCA uses
+  simulated fills; Real TCA reflects the live broker's fills once activated.
+
+---
+
 ## Configuration
 
 All settings are environment-driven (`backend/app/config.py`). Nothing is
@@ -301,11 +425,17 @@ See `.env.example` and `.env.production.example`.
 | GET/POST | `/api/agents` · `/api/agents/{id}/signal` | Agent fleet + signals |
 | GET/POST | `/api/llm/providers` · `/api/llm/providers/{id}/test` · `/api/llm/analyze` | Any AI endpoint (saved providers, encrypted keys), connection test, reasoning |
 | GET/POST | `/api/settings/connections` · `/api/settings/connections/{id}/test` | Masked credential manager + read-only probes (hot reload, no restart) |
-| POST | `/api/backtest/run` · `/api/backtest/walk-forward` | Backtests |
+| POST | `/api/backtest/run` · `/api/backtest/walk-forward` | Legacy + walk-forward backtests |
+| GET | `/api/backtest/catalog` | Simulator config schema, Strategy Lab indicators/operators, optimizer catalog and limits |
+| POST | `/api/backtest/advanced` | Event-driven backtest (`strategy: "rules"` + structured `rules` DSL for Strategy Lab) |
+| POST | `/api/backtest/optimize` | Grid search on in-sample data → untouched holdout, top-k OOS, Deflated Sharpe, Monte Carlo |
 | GET | `/api/backtest/precision?symbol=` | OOS ML precision by confidence |
-| GET/POST | `/api/execution/{status,account,positions}` · `/api/execution/order` | Broker execution |
+| GET/POST | `/api/execution/{status,account,positions}` · `/api/execution/order` | Broker execution (order types per account mode) |
+| GET/DELETE | `/api/execution/orders` · `/api/execution/order/{id}` | Order history with type/trigger fields, cancel |
 | POST | `/api/execution/preview` | Dry-run the safety guard (no order) |
 | GET/POST | `/api/execution/safety` · `/api/execution/kill-switch` | Safety status / halt |
+| GET/POST/DELETE | `/api/execution/algos` · `/api/execution/algos/{id}` | Paper TWAP/VWAP execution algos (Demo only) |
+| GET | `/api/execution/tca` | Transaction-cost analysis (implementation shortfall, coverage, fees) |
 | GET/POST | `/api/models` · `/api/models/train` | Model registry + training |
 | GET | `/api/market/quote` · `/api/market/ohlcv` | Market data |
 | GET | `/api/chart/catalog` · `/api/chart/ohlcv` · `/api/chart/quotes` · `/api/chart/screener` · `/api/chart/sources` | Chart Terminal (bars, quotes, screener, global feed inventory) |
@@ -325,16 +455,18 @@ omnitrader/
 ├── backend/
 │   ├── app/
 │   │   ├── services/      # features, signal_engine, ml_model, backtest_engine,
-│   │   │                  # analytics, risk_manager, risk_advanced, market_data,
-│   │   │                  # providers, prediction_markets, local_engine,
-│   │   │                  # model_registry, execution/{paper,alpaca,ccxt,manager}
-│   │   ├── routers/       # API endpoints (+ execution, models, signals)
+│   │   │                  # advanced_backtest, strategy_rules, robustness,
+│   │   │                  # backtest_optimizer, analytics, risk_manager,
+│   │   │                  # risk_advanced, market_data, providers,
+│   │   │                  # prediction_markets, local_engine, model_registry,
+│   │   │                  # execution/{paper,alpaca,ccxt,manager,algos,accounts}
+│   │   ├── routers/       # API endpoints (+ execution, backtest, models, signals)
 │   │   ├── models/        # SQLAlchemy models (portable SQLite/Postgres)
 │   │   ├── workers/       # Celery tasks (+ inline fallback)
 │   │   └── main.py
 │   ├── alembic/           # migrations (portable)
 │   ├── scripts/           # seed_db.py, demo.py
-│   ├── tests/             # pytest suite (256 tests)
+│   ├── tests/             # pytest suite (878 tests)
 │   └── requirements*.txt
 ├── frontend/              # React + Vite + TS
 ├── agents/                # optional external-framework adapters

@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 from typing import Any, Dict, List, Optional
 
@@ -13,11 +14,36 @@ from app.database import get_db
 from app.models.backtest import Backtest
 from app.models.user import User
 from app.routers.auth import get_current_user
+from app.services.advanced_backtest import (
+    CONFIG_BOUNDS,
+    CONFIG_DEFAULTS,
+    SIZING_MODES,
+    normalize_config,
+    run_advanced_backtest,
+)
 from app.services.backtest_engine import STRATEGY_CATALOG, run_backtest, walk_forward
+from app.services.backtest_optimizer import (
+    OBJECTIVES,
+    PARAM_SCHEMAS,
+    optimize_strategy,
+    optimizer_catalog,
+    validate_optimizer_request,
+)
 from app.services.market_data import MarketDataService
+from app.services.strategy_rules import (
+    RuleError,
+    indicator_catalog,
+    operator_catalog,
+    validate_rules,
+)
+from app.utils.security import mask_secret
 from app.workers.tasks import enqueue_backtest
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+MIN_BARS_ADVANCED = 80
+MIN_BARS_OPTIMIZER = 300
 
 # Bound persisted capital and strategy params so a request cannot store
 # absurd values or a huge JSON blob that later breaks the worker (CWE-20/770).
@@ -120,6 +146,56 @@ def _serialize(bt: Backtest) -> dict:
 @router.get("/strategies")
 async def strategies(user: User = Depends(get_current_user)):
     return [{"id": k, "label": v} for k, v in STRATEGY_CATALOG.items()]
+
+
+@router.get("/catalog")
+async def advanced_catalog(user: User = Depends(get_current_user)):
+    """Everything the Strategy Lab front end needs: strategies, cost config
+    schema, rule DSL indicators/operators and optimizer parameter grids."""
+    strategies = [{"id": k, "label": v, "custom": False} for k, v in STRATEGY_CATALOG.items()]
+    strategies.append(
+        {
+            "id": "rules",
+            "label": "Custom rules (Strategy Lab)",
+            "custom": True,
+            "description": "Declarative, server-validated entry/exit rules — no code execution.",
+        }
+    )
+    config_schema = []
+    for key, default in CONFIG_DEFAULTS.items():
+        if key == "sizing":
+            config_schema.append({"key": key, "type": "select", "default": default, "options": list(SIZING_MODES)})
+        elif key == "long_only":
+            config_schema.append({"key": key, "type": "bool", "default": default})
+        else:
+            lo, hi = CONFIG_BOUNDS[key]
+            config_schema.append({"key": key, "type": "number", "default": default, "min": lo, "max": hi})
+    return {
+        "strategies": strategies,
+        "config_schema": config_schema,
+        "config_defaults": dict(CONFIG_DEFAULTS),
+        "optimizer": optimizer_catalog(),
+        "optimizer_strategies": list(PARAM_SCHEMAS.keys()),
+        "objectives": [{"id": k, "label": k.replace("_", " ").title()} for k in OBJECTIVES],
+        "rules": {
+            "indicators": indicator_catalog(),
+            "operators": operator_catalog(),
+            "max_conditions": 24,
+            "max_depth": 4,
+            "max_bytes": 16 * 1024,
+        },
+        "limits": {
+            "min_bars_advanced": MIN_BARS_ADVANCED,
+            "min_bars_optimizer": MIN_BARS_OPTIMIZER,
+            "max_initial_capital": MAX_INITIAL_CAPITAL,
+            "max_params_bytes": MAX_PARAMS_BYTES,
+        },
+        "monte_carlo": {"default_paths": 1000, "min_paths": 50, "max_paths": 5000, "default_seed": 42},
+        "disclaimer": (
+            "Backtests and optimizations are hypothetical simulations based on historical data. They exclude taxes "
+            "and real-world frictions not modelled in the config, and they do not predict or guarantee future results."
+        ),
+    }
 
 
 @router.get("")
@@ -227,6 +303,172 @@ async def quick_backtest(
         raise HTTPException(400, "Not enough history")
     res = await asyncio.to_thread(run_backtest, df, strategy=strategy)
     res["source"] = "quick"
+    return res
+
+
+class AdvancedBacktestRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    symbol: str = Field(default="AAPL", min_length=1, max_length=32)
+    strategy: str = Field(default="ensemble", min_length=1, max_length=32)
+    start_date: str = Field(default="2020-01-01", min_length=1, max_length=10)
+    end_date: Optional[str] = Field(default=None, max_length=10)
+    initial_capital: float = Field(default=100_000.0, gt=0, le=MAX_INITIAL_CAPITAL)
+    params: Optional[dict] = Field(default_factory=dict)
+    rules: Optional[dict] = None
+    config: Optional[dict] = Field(default_factory=dict)
+    monte_carlo: bool = True
+
+
+class OptimizeRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    symbol: str = Field(default="AAPL", min_length=1, max_length=32)
+    strategy: str = Field(default="ensemble", min_length=1, max_length=32)
+    start_date: str = Field(default="2018-01-01", min_length=1, max_length=10)
+    end_date: Optional[str] = Field(default=None, max_length=10)
+    initial_capital: float = Field(default=100_000.0, gt=0, le=MAX_INITIAL_CAPITAL)
+    params: Optional[dict] = Field(default_factory=dict)
+    config: Optional[dict] = Field(default_factory=dict)
+    objective: str = Field(default="sharpe", min_length=1, max_length=32)
+    is_fraction: float = Field(default=0.7, ge=0.5, le=0.9)
+    top_k: int = Field(default=5, ge=1, le=10)
+    grid: Optional[dict] = Field(default_factory=dict)
+    monte_carlo_paths: int = Field(default=1000, ge=50, le=5000)
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
+
+
+def _validated_config(raw: Optional[dict]) -> Dict[str, Any]:
+    try:
+        return normalize_config(raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)[:200])
+
+
+def _resolve_window(end_date: Optional[str], start_date: str) -> str:
+    from datetime import date
+
+    end = end_date or date.today().isoformat()
+    _validate_dates(start_date, end)
+    if end < start_date:
+        raise HTTPException(400, "end_date must be on or after start_date")
+    return end
+
+
+async def _history(symbol: str, start: str, end: str, min_bars: int, label: str):
+    market = MarketDataService()
+    df = await market.get_history_df(symbol, start, end, "1d")
+    if df is None or len(df) < min_bars:
+        raise HTTPException(400, f"Not enough history for {label} (need >= {min_bars} bars)")
+    return df
+
+
+@router.post("/advanced")
+async def advanced_backtest_endpoint(req: AdvancedBacktestRequest, user: User = Depends(get_current_user)):
+    """Event-driven backtest with realistic frictions, risk controls and a trade ledger."""
+    end = _resolve_window(req.end_date, req.start_date)
+    strategy = req.strategy
+    if strategy != "rules" and strategy not in STRATEGY_CATALOG:
+        raise HTTPException(400, f"Unknown strategy: {strategy}")
+    try:
+        symbol = MarketDataService.validate_symbol(req.symbol)
+    except ValueError:
+        raise HTTPException(400, "Invalid symbol")
+    params = _validate_params(req.params)
+    config = _validated_config(req.config)
+
+    validated_rules = None
+    if strategy == "rules":
+        if not req.rules:
+            raise HTTPException(400, "rules are required when strategy is 'rules'")
+        try:
+            validated_rules = validate_rules(req.rules)
+        except RuleError as exc:
+            raise HTTPException(400, str(exc)[:200])
+        # Round-trip through JSON so only plain JSON types reach the worker.
+        validated_rules = json.loads(json.dumps(validated_rules, allow_nan=False))
+    elif req.rules:
+        raise HTTPException(400, "rules can only be used with strategy='rules'")
+
+    df = await _history(symbol, req.start_date, end, MIN_BARS_ADVANCED, "an advanced backtest")
+    try:
+        res = await asyncio.to_thread(
+            run_advanced_backtest,
+            df,
+            strategy=strategy,
+            params=params,
+            rules=validated_rules,
+            initial_capital=req.initial_capital,
+            config=config,
+            include_curve=True,
+            monte_carlo=req.monte_carlo,
+            symbol=symbol,
+        )
+    except (RuleError, ValueError) as exc:
+        raise HTTPException(400, str(exc)[:200])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("advanced backtest failed: %s", mask_secret(str(exc))[:200])
+        raise HTTPException(400, f"Backtest failed: {mask_secret(str(exc))[:160]}")
+    if not isinstance(res, dict) or res.get("error"):
+        raise HTTPException(400, str((res or {}).get("error", "Backtest failed"))[:200])
+    res["source"] = "advanced"
+    res["symbol"] = symbol
+    res["start_date"] = req.start_date
+    res["end_date"] = end
+    res["data_source"] = "market_data_service"
+    return res
+
+
+@router.post("/optimize")
+async def optimize_endpoint(req: OptimizeRequest, user: User = Depends(get_current_user)):
+    """In-sample grid search; winner evaluated once on the untouched holdout."""
+    end = _resolve_window(req.end_date, req.start_date)
+    if req.strategy not in PARAM_SCHEMAS:
+        raise HTTPException(
+            400,
+            f"Strategy '{req.strategy}' has no tunable parameters. Choose one of: {', '.join(PARAM_SCHEMAS.keys())}",
+        )
+    if req.objective not in OBJECTIVES:
+        raise HTTPException(400, f"objective must be one of: {', '.join(OBJECTIVES)}")
+    try:
+        symbol = MarketDataService.validate_symbol(req.symbol)
+    except ValueError:
+        raise HTTPException(400, "Invalid symbol")
+    params = _validate_params(req.params)
+    grid = _validate_params(req.grid)
+    config = _validated_config(req.config)
+    try:
+        # Fail fast on bad grids before paying for a market-data fetch.
+        validate_optimizer_request(req.strategy, params, grid or None, req.objective)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)[:200])
+    df = await _history(symbol, req.start_date, end, MIN_BARS_OPTIMIZER, "optimization")
+    try:
+        res = await asyncio.to_thread(
+            optimize_strategy,
+            df,
+            strategy=req.strategy,
+            base_params=params,
+            config=config,
+            objective=req.objective,
+            is_fraction=req.is_fraction,
+            top_k=req.top_k,
+            initial_capital=req.initial_capital,
+            grid=grid or None,
+            monte_carlo_paths=req.monte_carlo_paths,
+            seed=req.seed,
+            symbol=symbol,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)[:200])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("optimizer failed: %s", mask_secret(str(exc))[:200])
+        raise HTTPException(400, f"Optimization failed: {mask_secret(str(exc))[:160]}")
+    if not isinstance(res, dict) or res.get("error"):
+        raise HTTPException(400, str((res or {}).get("error", "Optimization failed"))[:200])
+    res["source"] = "optimizer"
+    res["start_date"] = req.start_date
+    res["end_date"] = end
     return res
 
 

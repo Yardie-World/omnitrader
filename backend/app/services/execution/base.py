@@ -16,8 +16,10 @@ class OrderRequest:
     symbol: str
     side: str                      # "buy" | "sell"
     quantity: float
-    order_type: str = "market"     # market | limit
+    order_type: str = "market"     # market | limit | stop | stop_limit | trailing_stop (advanced: paper only)
     limit_price: Optional[float] = None
+    stop_price: Optional[float] = None
+    trail_percent: Optional[float] = None
     asset_class: str = "stock"
     client_order_id: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
