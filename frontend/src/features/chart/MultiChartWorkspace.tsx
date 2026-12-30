@@ -60,7 +60,7 @@ import type {
   PriceAlert,
 } from './types';
 
-export type PanelSource = 'auto' | 'binance' | 'bybit' | 'okx' | 'twelvedata' | 'finnhub' | 'keyless';
+export type PanelSource = 'auto' | 'binance' | 'bybit' | 'okx' | 'twelvedata' | 'finnhub' | 'swissquote' | 'keyless';
 
 interface PanelConfig {
   id: string;
@@ -111,8 +111,9 @@ const SOURCE_OPTIONS: Record<string, { id: PanelSource; label: string }[]> = {
   ],
   forex: [
     { id: 'auto', label: 'Auto (best)' },
-    { id: 'twelvedata', label: 'Twelve Data · live' },
-    { id: 'keyless', label: 'Keyless tape (CNBC/gold-api)' },
+    { id: 'swissquote', label: 'Swissquote BBO · real-time (~2s)' },
+    { id: 'twelvedata', label: 'Twelve Data · live WS' },
+    { id: 'keyless', label: 'Keyless tape (Swissquote/gold-api/CNBC)' },
   ],
   stock: [
     { id: 'auto', label: 'Auto (best)' },
@@ -136,7 +137,7 @@ const SOURCE_OPTIONS: Record<string, { id: PanelSource; label: string }[]> = {
 
 const PANEL_TEMPLATES: { symbol: string; interval: ChartInterval; source: PanelSource }[] = [
   { symbol: 'BTC/USDT', interval: '1m', source: 'binance' },
-  { symbol: 'XAUUSD', interval: '1m', source: 'twelvedata' },
+  { symbol: 'XAUUSD', interval: '1m', source: 'swissquote' },
   { symbol: 'EURUSD', interval: '5m', source: 'keyless' },
   { symbol: 'AAPL', interval: '1m', source: 'finnhub' },
   { symbol: 'ETH/USDT', interval: '1m', source: 'bybit' },
@@ -146,7 +147,7 @@ const PANEL_TEMPLATES: { symbol: string; interval: ChartInterval; source: PanelS
   { symbol: 'SPY', interval: '1m', source: 'finnhub' },
 ];
 
-const VALID_SOURCES = new Set<string>(['auto', 'binance', 'bybit', 'okx', 'twelvedata', 'finnhub', 'keyless']);
+const VALID_SOURCES = new Set<string>(['auto', 'binance', 'bybit', 'okx', 'twelvedata', 'finnhub', 'swissquote', 'keyless']);
 const VALID_TYPES = new Set<string>(['candles', 'bars', 'line', 'area']);
 const VALID_INTERVALS = new Set<string>(CHART_INTERVALS.map((c) => c.value));
 

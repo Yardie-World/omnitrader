@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OmniTrader Floating AI Analyzer</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <header class="head">
+    <div class="logo" aria-hidden="true">OT</div>
+    <div class="head-text">
+      <h1>OmniTrader AI Analyzer</h1>
+      <p>Floating paper-only overlay for trading sites</p>
+    </div>
+    <span class="pill">Paper only</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>1 · Backend connection</h2>
+      <label class="field">
+        <span>Backend URL</span>
+        <input id="backendUrl" type="url" placeholder="http://127.0.0.1:8000" spellcheck="false" autocomplete="off">
+      </label>
+      <div class="row">
+        <button id="testBtn" class="btn" type="button">Test connection</button>
+        <span id="versionTag" class="muted"></span>
+      </div>
+      <div id="connStatus" class="status" role="status" aria-live="polite">Not checked yet.</div>
+    </section>
+
+    <section class="card" id="authCard">
+      <h2>2 · Account <span class="muted">(local OmniTrader login)</span></h2>
+      <div id="signedOut">
+        <div class="grid2">
+          <label class="field">
+            <span>Username</span>
+            <input id="username" type="text" maxlength="64" autocomplete="username" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input id="password" type="password" maxlength="128" autocomplete="current-password">
+          </label>
+        </div>
+        <button id="loginBtn" class="btn gold" type="button">Sign in</button>
+        <p class="fine">Credentials go only to your OmniTrader backend. The token is kept in this browser profile's extension storage and is never exposed to web pages.</p>
+      </div>
+      <div id="signedIn" class="hidden">
+        <p class="ok-line">Signed in as <strong id="whoami"></strong></p>
+        <button id="logoutBtn" class="btn" type="button">Sign out</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3 · Floating panel on this tab</h2>
+      <div class="row">
+        <button id="toggleBtn" class="btn gold" type="button">Show panel</button>
+        <button id="refreshBtn" class="btn" type="button">Refresh</button>
+      </div>
+      <div id="tabStatus" class="status" role="status" aria-live="polite"></div>
+      <p class="fine">On TradingView, HFM, Exness and MT5 WebTrader the panel appears automatically when a symbol is detected. On other sites use “Show panel”, or enable “Show on all websites” below.</p>
+    </section>
+
+    <section class="card">
+      <h2>4 · Preferences</h2>
+      <div class="grid2">
+        <label class="field">
+          <span>Focus timeframe</span>
+          <select id="timeframe">
+            <option value="1m">1m</option>
+            <option value="5m">5m</option>
+            <option value="15m">15m</option>
+            <option value="30m">30m</option>
+            <option value="1h">1h</option>
+            <option value="4h">4h</option>
+            <option value="1d">1d</option>
+            <option value="1w">1w</option>
+            <option value="1M">1M</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Auto-refresh (8–120s)</span>
+          <input id="refreshSeconds" type="number" min="8" max="120" step="1" value="15">
+        </label>
+      </div>
+      <label class="check"><input id="autoDetect" type="checkbox" checked> <span>Auto-detect the symbol from the chart page</span></label>
+      <label class="check"><input id="showOnAllSites" type="checkbox"> <span>Show the floating panel on all websites (not only trading sites)</span></label>
+      <div class="row">
+        <button id="saveBtn" class="btn gold" type="button">Save preferences</button>
+        <span id="saveNote" class="muted" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section class="card about">
+      <h2>How it works &amp; safety</h2>
+      <p>The overlay reads the symbol shown on the host page, then asks <strong>your own OmniTrader backend</strong> for an independent real-time quote and multi-timeframe read. The analysis never uses the host page's chart feed, so a lagging broker chart cannot freeze its price or signals.</p>
+      <p class="warn">Paper-only educational analysis. Not investment advice, no profit promises, and no orders can be placed — the extension only calls read-only analyzer endpoints (login, health, status, analyze).</p>
+      <p class="fine">Privacy: credentials are only entered here in the popup; the bearer token is kept in <code>chrome.storage.session</code> (in-memory for this browser session) and attached to requests only by the background worker. No analytics, no third-party servers.</p>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span id="footNote">OmniTrader Floating AI Analyzer</span>
+  </footer>
+</body>
+</html>

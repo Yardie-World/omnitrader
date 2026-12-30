@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useAuthStore } from '../stores/authStore';
 
 /** One real-time tick pushed by /ws/market (from live_feed: Binance/Bybit/OKX,
- * Finnhub, Twelve Data or the keyless CNBC/gold-api tape). */
+ * Finnhub, Twelve Data or the keyless Swissquote/CNBC/gold-api tape). */
 export interface LiveTick {
   symbol: string;
   price: number;
@@ -22,7 +22,7 @@ export interface LiveTick {
 export type StreamItem = string | { symbol: string; source?: string };
 
 const MAX_STREAM_SYMBOLS = 20;
-const VALID_SOURCES = new Set(['auto', 'binance', 'bybit', 'okx', 'twelvedata', 'finnhub', 'keyless']);
+const VALID_SOURCES = new Set(['auto', 'binance', 'bybit', 'okx', 'twelvedata', 'finnhub', 'swissquote', 'keyless']);
 
 interface Subscription {
   symbol: string;

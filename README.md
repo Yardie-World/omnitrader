@@ -1,8 +1,10 @@
 ﻿# OmniTrader AI
 
 **A unified, self-contained AI trading terminal** — real-time multi-venue market
-data (Binance with Bybit/OKX failover, Finnhub, Twelve Data, keyless FX/metals
-tape), an evidence-based strategy library, a multi-sleeve signal engine,
+data (Binance with Bybit/OKX failover, Finnhub, Twelve Data, keyless Swissquote
+BBO FX/metals + CNBC/gold-api tape), a **Floating AI Analyzer browser
+extension** for third-party trading sites, an evidence-based strategy library,
+a multi-sleeve signal engine,
 event-driven backtesting with Strategy Lab, walk-forward, untouched-holdout
 optimization and robustness analytics, a multi-agent registry, and a paper-first
 execution desk (advanced order types, TWAP/VWAP algos, transaction-cost
@@ -35,11 +37,14 @@ React.
 > ticks stream keyless from **Binance, Bybit and OKX simultaneously** (each
 > venue keeps its own live quote; Binance is the default/headline and automatic
 > failover covers outages), so crypto real-time data costs nothing beyond
-> hosting. **XAUUSD, XAGUSD, EURUSD, GBPUSD, USDJPY, indices and other
-> FX/metals are supported**: live ticks arrive from Twelve Data's WebSocket
-> when a free key is configured, with a **keyless fallback tape** (CNBC quote
-> cache for FX/indices/futures and gold-api.com for spot metals) so charts keep
-> updating without any paid key. US stock trades stream from Finnhub when keyed
+> hosting. **XAUUSD, XAGUSD, EURUSD, GBPUSD, USDJPY and other spot
+> metals/FX stream keyless every ~2 s from Swissquote's public BBO**
+> (millisecond exchange timestamps, bid/ask mid) — no paid key needed. Twelve
+> Data's WebSocket (free key) adds vendor ticks, while the **keyless fallback
+> tape** (CNBC quote cache for FX/indices/futures and gold-api.com for spot
+> metals) stays as a safety net. A headline tick is only replaced by a print
+> with a newer exchange timestamp, so a stale vendor print can never freeze
+> gold while spot moves. US stock trades stream from Finnhub when keyed
 > and otherwise fall back to the keyless tape. The **multi-chart split
 > workspace** lets you place charts from different sources side by side (e.g.
 > BTC/USDT · Binance, BTC/USDT · Bybit, XAUUSD · Twelve Data, EURUSD · Keyless
@@ -226,32 +231,51 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   `polling`. Screener, technicals gauge, price alerts, watchlist and snapshot
   export are built in. Every series is
   badged with its true upstream (`LIVE · BINANCE`, `LIVE · BYBIT`, `LIVE · OKX`,
-  `LIVE · TWELVEDATA`, `LIVE · FINNHUB`, `LIVE · GOLDAPI`, `LIVE · CNBC`,
-  `LIVE · YAHOO`, `LIVE · POLYGON`, `LIVE · ALPACA`, `LIVE · CCXT`,
+  `LIVE · TWELVEDATA`, `LIVE · FINNHUB`, `LIVE · SWISSQUOTE`, `LIVE · GOLDAPI`,
+  `LIVE · CNBC`, `LIVE · YAHOO`, `LIVE · POLYGON`, `LIVE · ALPACA`, `LIVE · CCXT`,
   `SYNTHETIC DATA`) across a global feed chain: keyed providers → Yahoo → CCXT
   exchanges → simulator (`DATA_FEED_POLICY=official` skips Yahoo and OpenBB so
   only documented keyed APIs, direct exchange APIs and the labelled simulator
   remain; there is no keyless official global stock/ETF/FX feed). The symbol
   search / watchlist "Global feeds" inventory lists the live streaming venues
   too: **Binance (real-time WS)**, **Bybit (real-time WS)**, **OKX (real-time
-  WS)** and the **keyless tape (CNBC + gold-api)**. See
-  [`docs/CHART.md`](docs/CHART.md).
+  WS)**, **Swissquote BBO (~2 s FX + spot metals)** and the **keyless tape
+  (CNBC + gold-api)**. Pin `Swissquote` per panel to stream spot metals/FX
+  independently of any keyed vendor. See [`docs/CHART.md`](docs/CHART.md).
 - **Multi-chart split workspace** (the **Split** button in the chart top bar):
   divide the screen into an auto grid or fixed **2×1 / 1×2 / 2×2 / 3×2 / 3×3**
   layouts. **Add chart** adds panels (up to 9); each panel has its own **symbol,
   interval, chart type, live source, indicators and drawings**. Live sources
   can be pinned per panel: crypto → **Auto / Binance / Bybit / OKX**; FX &
-  metals → **Auto / Twelve Data / Keyless tape**; stocks/ETFs → **Auto /
-  Finnhub / Keyless tape**; indices/commodities → **Auto / Keyless tape**.
+  metals → **Auto / Swissquote / Twelve Data / Keyless tape**; stocks/ETFs →
+  **Auto / Finnhub / Keyless tape**; indices/commodities → **Auto / Keyless
+  tape**.
   Panels are rearranged by **dragging the ⠿ handle** onto another panel or with
   the ‹ › buttons; each can be refreshed, opened in the full single-chart
   workspace, or closed (closing the last one returns to single view). Layout,
   panels, sources and indicators persist in browser storage and split mode
   survives reloads. One shared `/ws/market` socket streams all panels with
   per-panel source pinning.
+- **Floating AI Analyzer browser extension** (`extension/`, Manifest V3 for
+  Chrome/Edge): a draggable Shadow-DOM panel that overlays **TradingView, HFM,
+  Exness, MT5 WebTrader** and other chart sites. It detects the symbol on the
+  host page (or takes a manual symbol), then reads **OmniTrader's own**
+  real-time price and multi-timeframe analysis via a read-only backend
+  endpoint (`GET /api/analyzer/analyze`) — so a lagging broker chart can never
+  freeze the analyzer's price or signals. Shows independent price/freshness
+  (Swissquote BBO bid/ask + tick age), consensus lean across 15m/1h/4h/1d,
+  confidence/agreement, strict high-conviction filter status with historical
+  hit-rates, support/resistance + ATR, an illustrative paper-only ATR plan,
+  news/macro/calendar context, and a best-effort host-page price comparison
+  (display-only). The toolbar popup handles backend URL/connection test,
+  sign-in (token kept only in the service worker's session storage, never
+  exposed to pages), preferences and show/hide. Paper-only, not investment
+  advice, no orders can be placed. See [`docs/EXTENSION.md`](docs/EXTENSION.md)
+  and [`extension/README.md`](extension/README.md).
 - **Settings → Live Data**: real-time provider health card (crypto/stocks/forex
   provider, connected state, watched symbols, last tick age, reconnects,
-  Binance/Bybit/OKX venue states) plus keyless CNBC/gold-api tape counters;
+  Binance/Bybit/OKX venue states) plus keyless Swissquote BBO / CNBC / gold-api
+  tape counters (symbols polled, ticks, polls, last ok time, error);
   auto-refreshes every 10 s while visible. Tokens/keys are never shown.
 - **Settings → Data & Brokers**: masked credential manager for 19 integrations
   across market data (Massive/Polygon, Twelve Data, Tiingo, Alpha Vantage,
@@ -259,7 +283,7 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   whose keys also power Alpaca Market Data) and Telegram. Saves to
   `backend/.env`, hot-reloads the API and runs read-only probes. Raw keys are
   never returned. A CLI helper lives at `scripts\setup_api_keys.ps1`.
-  **Binance, Bybit, OKX and the keyless CNBC/gold-api tape need no key** — they
+  **Binance, Bybit, OKX and the keyless Swissquote BBO + CNBC/gold-api tape need no key** — they
   are always on for market data and visible under Settings → Live Data; keys
   are only optional upgrades for stocks (Finnhub), FX/metals history (Twelve
   Data) and extra chart/data providers.
@@ -269,7 +293,7 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   health checks, Makefile, TLS script.
 
 ### Tested
-`917` backend tests (engine determinism, no-look-ahead, causal features, risk
+`936` backend tests (engine determinism, no-look-ahead, causal features, risk
 limits, optimizer weights, ML pipeline, all broker adapters, LLM client + AI
 provider registry (encryption at rest, key redaction, SSRF rules, CRUD,
 ownership isolation, test/probe, agent review), credential storage (masking,
@@ -288,8 +312,14 @@ Keltner, RSI-2, OBV, MFI, VWAP…)**, **the seven new evidence-based strategies*
 in the vectorised and event-driven engines + optimizer grids, **Binance-first
 crypto stream handlers with Bybit/OKX failover and `/ws/market` tick push**,
 **per-source tick storage and source-pinned subscriptions/queries (Binance,
-Bybit, OKX, Twelve Data, Finnhub, keyless) plus delayed-flag clearing on fresh
-ticks**, **security hardening** (news headline URLs restricted to http/https,
+Bybit, OKX, Twelve Data, Finnhub, Swissquote, keyless) plus delayed-flag clearing on fresh
+ticks**, **keyless Swissquote BBO real-time spot metals/FX tape** (freshest
+exchange timestamp wins, stale-vendor protection, source aliases/pinning),
+**Floating AI Analyzer** (symbol normalization, multi-timeframe consensus,
+levels + illustrative paper plan, fresh live-tick preference, auth/input
+validation, secret-free responses) and **extension static invariants** (MV3
+least privilege, session-only token handled by the background worker, no
+unsafe DOM sinks, read-only endpoint allowlist), **security hardening** (news headline URLs restricted to http/https,
 masked provider errors, agent-log paths taken from the verified DB id and
 path-sanitised), full API smoke + agent lifecycle + execution + backtest + chart workspace
 (prev-close semantics, global feed chain, multi-exchange CCXT, screener
@@ -617,9 +647,10 @@ omnitrader/
 │   │   └── main.py
 │   ├── alembic/           # migrations (portable)
 │   ├── scripts/           # seed_db.py, demo.py
-│   ├── tests/             # pytest suite (917 tests)
+│   ├── tests/             # pytest suite (936 tests)
 │   └── requirements*.txt
 ├── frontend/              # React + Vite + TS
+├── extension/             # MV3 floating AI Analyzer (Chrome/Edge)
 ├── agents/                # optional external-framework adapters
 ├── infra/                 # nginx, prometheus, grafana
 ├── docker-compose.yml / docker-compose.prod.yml

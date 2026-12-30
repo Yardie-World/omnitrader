@@ -70,7 +70,7 @@ const DEFAULT_WATCHLIST = [
 const MAX_WATCHLIST = 40;
 const CHART_TYPES: ChartType[] = ['candles', 'bars', 'line', 'area'];
 // Real-time prices and the forming candle arrive over /ws/market (Binance /
-// Bybit / OKX, Finnhub, Twelve Data, CNBC/gold-api). REST polling is now only
+// Bybit / OKX, Finnhub, Twelve Data, Swissquote/CNBC/gold-api). REST polling is now only
 // the reconciliation/backfill path, so it can be gentler on the providers.
 const POLL_MS = 8000;
 const POLL_INTRADAY_MS = 6000;

@@ -32,7 +32,14 @@ interface TapeStatus {
   interests: number;
   max_interests: number;
   poll_seconds: number;
+  swiss_poll_seconds?: number;
+  swissquote_running?: boolean;
   sources: string[];
+  swissquote_symbols?: number;
+  swissquote_polls?: number;
+  swissquote_ticks?: number;
+  last_swissquote_ok_at?: number | null;
+  swissquote_error?: string | null;
   cnbc_symbols: number;
   gold_symbols: number;
   polls: number;
@@ -56,14 +63,15 @@ const FEED_META: Record<string, { label: string; free: string; detail: string }>
   },
   forex: {
     label: 'Forex & spot metals',
-    free: 'Optional Twelve Data key + keyless fallback',
-    detail: 'XAUUSD, XAGUSD, EURUSD, GBPUSD and majors stream via Twelve Data WebSocket when keyed; the keyless CNBC/gold-api tape is always running.',
+    free: 'Keyless Swissquote BBO (~2s) + optional Twelve Data key',
+    detail: 'Spot metals (XAUUSD, XAGUSD, XPTUSD, XPDUSD) and FX pairs stream from Swissquote’s public BBO every ~2s; Twelve Data WebSocket adds vendor ticks when keyed, with CNBC/gold-api as always-on fallbacks.',
   },
 };
 
 const TAPE_LABELS: Record<string, string> = {
+  swissquote: 'Swissquote public BBO (spot metals + FX, ~2s real-time)',
   cnbc: 'CNBC quote cache (FX, indices, futures, US stocks)',
-  goldapi: 'gold-api.com spot metals (XAU/XAG/XPT/XPD)',
+  goldapi: 'gold-api.com spot metals fallback (XAU/XAG/XPT/XPD)',
 };
 
 function ago(ts: number | null | undefined): string {
@@ -132,8 +140,8 @@ export default function LiveDataSettings() {
             <ShieldCheck size={13} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
             <span>
               Tick streaming is free for crypto (Binance/Bybit/OKX public WebSockets) and works for forex &amp; spot
-              metals (XAUUSD, XAGUSD, EURUSD, GBPUSD…) with the keyless CNBC + gold-api tape even without any API key.
-              Optional free keys (Finnhub, Twelve Data) upgrade stocks and FX to direct vendor WebSockets. Tokens and
+              metals (XAUUSD, XAGUSD, EURUSD, GBPUSD…) with the keyless Swissquote BBO (~2s) + CNBC/gold-api tape even
+              without any API key. Optional free keys (Finnhub, Twelve Data) add direct vendor WebSockets. Tokens and
               keys are never shown here.
             </span>
           </div>
@@ -265,15 +273,18 @@ export default function LiveDataSettings() {
                 </Badge>
               ))}
               <span className="font-mono text-[10px] uppercase tracking-wider text-gray-500">
-                every {tape.poll_seconds}s · only symbols on screen
+                FX/metals every {tape.swiss_poll_seconds ?? 2}s · CNBC/gold-api every {tape.poll_seconds}s · only symbols
+                on screen
               </span>
             </div>
-            <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
               {[
                 ['Watched', `${tape.interests} / ${tape.max_interests}`],
+                ['Swissquote symbols', String(tape.swissquote_symbols ?? 0)],
+                ['Swissquote ticks', String(tape.swissquote_ticks ?? 0)],
+                ['Swiss shows last OK', ago(tape.last_swissquote_ok_at)],
                 ['CNBC symbols', String(tape.cnbc_symbols)],
                 ['Gold symbols', String(tape.gold_symbols)],
-                ['Polls', String(tape.polls)],
                 ['Ticks stored', String(tape.ticks)],
                 ['Last OK', ago(tape.last_ok_at)],
               ].map(([label, value]) => (
@@ -285,6 +296,9 @@ export default function LiveDataSettings() {
             </dl>
             {tape.last_error && (
               <div className="font-mono text-[10px] text-warning">last error: {tape.last_error}</div>
+            )}
+            {tape.swissquote_error && (
+              <div className="font-mono text-[10px] text-warning">Swissquote error: {tape.swissquote_error}</div>
             )}
             {tape.note && <p className="text-[11px] leading-relaxed text-gray-500">{tape.note}</p>}
           </div>

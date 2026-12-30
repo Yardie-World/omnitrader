@@ -358,7 +358,7 @@ def _store_tick(
         "source": source_name,
         "received_at": now,
     }
-    for key in ("open", "high", "low"):
+    for key in ("open", "high", "low", "bid", "ask"):
         value = extra.get(key)
         try:
             num = float(value)
@@ -449,8 +449,11 @@ SOURCE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "okx": ("okx",),
     "twelvedata": ("twelvedata",),
     "finnhub": ("finnhub",),
-    "keyless": ("goldapi", "cnbc"),
-    "tape": ("goldapi", "cnbc"),
+    # Keyless tape: Swissquote public BBO (spot metals + FX, ~2s) is the
+    # fastest source, with gold-api and CNBC as always-on fallbacks.
+    "keyless": ("swissquote", "goldapi", "cnbc"),
+    "tape": ("swissquote", "goldapi", "cnbc"),
+    "swissquote": ("swissquote",),
     "cnbc": ("cnbc",),
     "goldapi": ("goldapi",),
 }
@@ -459,9 +462,10 @@ SOURCE_ALIASES: Dict[str, Tuple[str, ...]] = {
 def get_tick_for_source(symbol: str, source: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Latest tick for a requested source ('auto' = headline across venues).
 
-    Keyless requests pick the newest of gold-api (spot metals) and CNBC
-    (FX/indices/futures/stocks). Explicit venues return only their own tick so
-    a Binance panel and a Bybit panel never silently show each other's price.
+    Keyless requests pick the newest of Swissquote (spot metals + FX), gold-api
+    (spot metals) and CNBC (FX/indices/futures/stocks). Explicit venues return
+    only their own tick so a Binance panel and a Bybit panel never silently
+    show each other's price.
     """
     src = str(source or "").strip().lower()
     if src in ("", "auto"):
@@ -503,9 +507,9 @@ def tick_is_fresh(
     if stamp > now + _TICK_FUTURE_SKEW:
         return False
     max_age = max(15, min(120, int(bar_seconds or 0)))
-    # OTC FX / spot-metal feeds (Twelve Data, gold-api, CNBC) legitimately
-    # update every 30-90s in quiet periods; keep overlaying their last tick
-    # for up to 3 minutes instead of flipping the chart to DELAYED on 1m bars.
+    # OTC FX / spot-metal feeds (Swissquote BBO, Twelve Data, gold-api, CNBC)
+    # can pause between prints in quiet periods; keep overlaying their last
+    # tick for up to 3 minutes instead of flipping the chart to DELAYED on 1m bars.
     if str((info or {}).get("asset_class") or "").strip().lower() == "forex":
         max_age = max(max_age, 180)
     if now - stamp > max_age:

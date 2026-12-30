@@ -2,7 +2,7 @@
 
 Pushes real-time ticks collected by ``app.services.live_feed`` (Binance /
 Bybit / OKX crypto, Finnhub US stocks, Twelve Data FX/metals, plus the
-keyless CNBC/gold-api tape) to subscribed clients within ~0.75s. Quotes are
+keyless Swissquote/CNBC/gold-api tape) to subscribed clients within ~0.75s. Quotes are
 also refreshed through the REST pipeline every 15s as a safety net for
 instruments without a streaming source (indices, futures, etc.).
 
@@ -134,7 +134,7 @@ async def _poll_quotes_bounded(symbols: List[str]) -> Dict[str, object]:
     return {symbol: quote for symbol, quote in results if quote is not None}
 
 
-WS_SOURCES = ("auto", "binance", "bybit", "okx", "twelvedata", "finnhub", "keyless")
+WS_SOURCES = ("auto", "binance", "bybit", "okx", "twelvedata", "finnhub", "swissquote", "keyless")
 
 
 def _collect_ticks(symbols: List[Any], last_sent: Dict[str, int]) -> List[Dict[str, Any]]:

@@ -251,7 +251,7 @@ export default function ChartTopBar({
               style={{ color: streamConnected ? TV.up : TV.textDim }}
               title={
                 streamConnected
-                  ? 'Real-time /ws/market stream connected (Binance/Bybit/OKX crypto, Finnhub stocks, Twelve Data FX/metals, keyless CNBC/gold-api tape)'
+                  ? 'Real-time /ws/market stream connected (Binance/Bybit/OKX crypto, Finnhub stocks, Swissquote FX/metals, Twelve Data, keyless CNBC/gold-api tape)'
                   : 'Real-time stream reconnecting — prices still refresh via REST polling'
               }
               data-testid="stream-indicator"

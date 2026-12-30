@@ -25,7 +25,20 @@ header and in the top bar shows the **provenance of the series on screen**:
 | `LIVE · ALPACA` | Bars came from Alpaca Market Data (US stocks/ETFs, USD crypto) |
 | `LIVE · TIINGO` / `LIVE · ALPHAVANTAGE` | Bars came from the configured Tiingo (daily) or Alpha Vantage (native intraday/daily) feed |
 | `LIVE · CCXT` | Crypto bars came from a spot exchange via CCXT (direct venue API) |
+| `LIVE · SWISSQUOTE` | Streaming ticks came from Swissquote's public BBO (~2 s keyless spot metals + FX; bid/ask mid with ms exchange timestamps) |
+| `LIVE · CNBC` / `LIVE · GOLDAPI` | Streaming ticks came from the keyless fallback tape (CNBC quote cache / gold-api.com spot metals) |
 | `SYNTHETIC DATA` | No upstream answered — deterministic simulator, **never** live prices |
+
+**Keyless real-time FX + spot metals.** The backend polls Swissquote's public
+BBO every 2 s for interested symbols (up to 24 per cycle: XAUUSD, XAGUSD,
+XPTUSD, XPDUSD and supported FX pairs) and stores bid/ask + mid in the tick
+store. `swissquote` is an explicit pinned source; `keyless` / `auto` include it
+first, then CNBC and gold-api as fallbacks. The headline tick is only replaced
+by a print with a newer exchange timestamp, so a sparse/stale Twelve Data
+print can never freeze gold while spot moves. Twelve Data WebSocket ticks
+remain an optional keyed upgrade and Twelve Data continues to serve OHLCV
+history. Public third-party quotes are indicative and can differ slightly from
+your broker's executable prices.
 
 `LIVE · YAHOO` does **not** mean "only Yahoo exists". It means *this* series was
 served by Yahoo. Two policies control the order:
@@ -153,6 +166,11 @@ Notes:
   ]
 }
 ```
+
+After the historical providers the response also appends the live streaming
+venues (`binance`, `bybit`, `okx` and `keyless_tape`, labelled **Keyless tape
+(Swissquote + CNBC + gold-api)**) that power the multi-chart live source
+selector.
 
 Under `DATA_FEED_POLICY=official` the response reports `"feed_policy":
 "official"`, `"order": "keyed providers -> ccxt -> synthetic"`, and Yahoo has

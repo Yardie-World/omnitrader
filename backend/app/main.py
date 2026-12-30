@@ -23,6 +23,7 @@ from app.middleware import (
 )
 from app.routers import (
     agents,
+    analyzer,
     auth,
     backtest,
     chart,
@@ -306,6 +307,7 @@ app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 app.include_router(dashboard.router, prefix="/api/dashboard", tags=["dashboard"])
 app.include_router(market.router, prefix="/api/market", tags=["market"])
 app.include_router(chart.router, prefix="/api/chart", tags=["chart"])
+app.include_router(analyzer.router, prefix="/api/analyzer", tags=["analyzer"])
 app.include_router(stocks.router, prefix="/api/stocks", tags=["stocks"])
 app.include_router(crypto.router, prefix="/api/crypto", tags=["crypto"])
 app.include_router(forex.router, prefix="/api/forex", tags=["forex"])

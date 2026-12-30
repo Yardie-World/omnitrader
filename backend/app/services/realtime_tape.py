@@ -1,19 +1,23 @@
 """Keyless real-time tape aggregator for the chart workspace.
 
-Two keyless real-time feeds fill the gaps left by the keyed WebSockets
+Three keyless real-time feeds fill the gaps left by the keyed WebSockets
 (Finnhub stocks, Twelve Data FX) without spending any vendor credits:
 
+* **Swissquote public BBO** — spot metals (XAU/XAG/XPT/XPD) and FX pairs with a
+  ~1-2 second cadence and exchange timestamps. This is the primary real-time
+  source for gold/silver and FX: Twelve Data's free WebSocket can sit silent for
+  a minute between prints, which left the XAUUSD chart frozen while spot moved.
 * **CNBC quote cache** — US stocks/ETFs, global indices, front-month futures
   and FX pairs (majors, crosses and USD-base pairs). One batched request covers
   every symbol currently on screen.
-* **gold-api.com** — real-time spot XAU/XAG/XPT/XPD prices (the instrument that
-  spot-metal charts actually track, unlike COMEX futures).
+* **gold-api.com** — spot XAU/XAG/XPT/XPD fallback (updates ~every 30s).
 
-Quotes are written into the existing ``live_feed`` tick store (source ``cnbc``
-/ ``goldapi``) so the chart's forming candle, header price and watchlist rows
-update live through the same tick-overlay path as Binance/Finnhub/Twelve Data.
-Only symbols recently viewed in the workspace are polled (bounded LRU), and a
-new interest wakes the poller immediately.
+Quotes are written into the existing ``live_feed`` tick store (sources
+``swissquote`` / ``cnbc`` / ``goldapi``). The tick store's headline print is
+always the newest timestamp across sources, so a stale Twelve Data print can
+never freeze the chart while Swissquote ticks are arriving. Only symbols
+recently viewed in the workspace are polled (bounded LRU), and a new interest
+wakes both pollers immediately.
 """
 from __future__ import annotations
 
@@ -36,13 +40,21 @@ settings = get_settings()
 
 CNBC_URL = "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
 GOLD_API_URL = "https://api.gold-api.com/price/{code}"
+SWISSQUOTE_URL = (
+    "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/{base}/{quote}"
+)
 POLL_SECONDS = 8.0
+SWISS_POLL_SECONDS = 2.0
+SWISS_MAX_SYMBOLS = 24
+SWISS_CONCURRENCY = 6
 MAX_INTERESTS = 80
 HTTP_TIMEOUT = 6.0
 
 _INTERESTS: "OrderedDict[str, Optional[str]]" = OrderedDict()
 _WAKE: Optional[asyncio.Event] = None
+_SWISS_WAKE: Optional[asyncio.Event] = None
 _TASK: Optional[asyncio.Task] = None
+_SWISS_TASK: Optional[asyncio.Task] = None
 _RUNNING = False
 _CLIENT: Optional[httpx.AsyncClient] = None
 _CLIENT_LOOP: Any = None
@@ -54,6 +66,12 @@ _STATE: Dict[str, Any] = {
     "ticks": 0,
     "cnbc_symbols": 0,
     "gold_symbols": 0,
+    "swiss_symbols": 0,
+    "swiss_polls": 0,
+    "swiss_ticks": 0,
+    "last_swiss_poll_at": None,
+    "last_swiss_ok_at": None,
+    "swiss_error": None,
 }
 
 # Spot metals use gold-api (spot price), not CNBC/FX proxies.
@@ -133,11 +151,26 @@ def _parse_num(value: Any) -> Optional[float]:
 
 
 def _parse_time(value: Any) -> Optional[int]:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, (int, float)):
+        # Epoch seconds or milliseconds (Swissquote sends milliseconds).
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        if num > 10_000_000_000:
+            num /= 1000.0
+        return int(num)
     text = str(value).strip()
     if not text:
         return None
+    if text.replace(".", "", 1).isdigit():
+        num = float(text)
+        if not math.isfinite(num) or num <= 0:
+            return None
+        if num > 10_000_000_000:
+            num /= 1000.0
+        return int(num)
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
@@ -191,6 +224,75 @@ def parse_gold_quote(symbol: str, payload: Any) -> Optional[Dict[str, Any]]:
         return None
     ts = _parse_time(payload.get("updatedAt")) or int(time.time())
     return {"symbol": _clean_symbol(symbol), "price": price, "ts": ts, "source": "goldapi"}
+
+
+def swiss_instrument(symbol: Any, asset_class: Optional[str] = None) -> Optional[Tuple[str, str]]:
+    """Map a platform symbol to a Swissquote public BBO instrument (BASE, QUOTE).
+
+    Covers spot metals (XAU/XAG/XPT/XPD) and FX pairs whose two legs are both
+    currency/metal codes. Crypto, stocks, indices and futures return ``None``.
+    """
+    sym = _clean_symbol(symbol).replace("/", "").replace("-", "")
+    if sym.endswith("=X"):
+        sym = sym[:-2]
+    ac = (asset_class or "").strip().lower()
+    if ac and ac != "forex":
+        return None
+    if len(sym) != 6 or not sym.isalpha():
+        return None
+    base, quote = sym[:3], sym[3:]
+    if base == quote or base not in _FX_CCY or quote not in _FX_CCY:
+        return None
+    return base, quote
+
+
+def parse_swissquote_quote(symbol: Any, payload: Any) -> Optional[Dict[str, Any]]:
+    """Normalize a Swissquote public BBO payload into a tick dict (mid price).
+
+    The endpoint returns a list of venue entries, each with ``ts`` (epoch
+    milliseconds) and ``spreadProfilePrices`` (premium/prime/elite bid/ask).
+    The retail ``premium`` profile is used when present; the tick price is the
+    bid/ask mid, the convention spot XAUUSD charts display.
+    """
+    if not isinstance(payload, list):
+        return None
+    sym = _clean_symbol(symbol)
+    if not sym:
+        return None
+    best: Optional[Dict[str, Any]] = None
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        ts = _parse_time(entry.get("ts"))
+        if ts is None:
+            continue
+        profiles = entry.get("spreadProfilePrices")
+        if not isinstance(profiles, list):
+            continue
+        chosen: Optional[Dict[str, Any]] = None
+        for profile in profiles:
+            if isinstance(profile, dict) and str(profile.get("spreadProfile") or "").strip().lower() == "premium":
+                chosen = profile
+                break
+        if chosen is None:
+            chosen = next((p for p in profiles if isinstance(p, dict)), None)
+        if chosen is None:
+            continue
+        bid = _parse_num(chosen.get("bid"))
+        ask = _parse_num(chosen.get("ask"))
+        if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
+            continue
+        tick = {
+            "symbol": sym,
+            "price": (bid + ask) / 2.0,
+            "bid": bid,
+            "ask": ask,
+            "ts": int(ts),
+            "source": "swissquote",
+        }
+        if best is None or tick["ts"] > best["ts"]:
+            best = tick
+    return best
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -270,6 +372,39 @@ async def _fetch_gold(symbol: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+async def _fetch_swissquote(symbol: str) -> Optional[Dict[str, Any]]:
+    """Fetch the public Swissquote BBO for a spot-metal/FX symbol (keyless)."""
+    pair = swiss_instrument(symbol)
+    if pair is None:
+        return None
+    base, quote = pair
+    try:
+        client = _get_client()
+        resp = await asyncio.wait_for(
+            client.get(SWISSQUOTE_URL.format(base=base, quote=quote)), timeout=HTTP_TIMEOUT
+        )
+        if resp.status_code != 200:
+            return None
+        return parse_swissquote_quote(symbol, resp.json())
+    except Exception as exc:
+        logger.debug("Swissquote fetch failed for %s: %s", symbol, mask_secret(str(exc)))
+        return None
+
+
+def _wake_all() -> None:
+    for wake in (_WAKE, _SWISS_WAKE):
+        if wake is None:
+            continue
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            try:
+                wake.set()
+            except Exception:
+                pass
+
+
 def note_interest(symbol: Any, asset_class: Optional[str] = None) -> None:
     """Remember a symbol the workspace is showing (bounded LRU; wakes poller)."""
     sym = _clean_symbol(symbol)
@@ -284,16 +419,8 @@ def note_interest(symbol: Any, asset_class: Optional[str] = None) -> None:
     _INTERESTS[sym] = str(asset_class) if asset_class else None
     while len(_INTERESTS) > MAX_INTERESTS:
         _INTERESTS.popitem(last=False)
-    wake = _WAKE
-    if is_new and wake is not None:
-        try:
-            loop = asyncio.get_running_loop()
-            loop.call_soon_threadsafe(wake.set)
-        except RuntimeError:
-            try:
-                wake.set()
-            except Exception:
-                pass
+    if is_new:
+        _wake_all()
 
 
 async def poll_once() -> int:
@@ -337,22 +464,22 @@ async def poll_once() -> int:
                 stored += 1
     if gold_syms:
         results = await asyncio.gather(*(_fetch_gold(s) for s in gold_syms), return_exceptions=True)
-        now_ts = int(time.time())
         for result in results:
             if not isinstance(result, dict):
                 continue
             sym = result["symbol"]
             existing = live_feed.get_tick(sym)
-            if existing and str(existing.get("source") or "") != "goldapi":
+            if existing is not None:
                 try:
-                    age = now_ts - int(existing.get("ts") or 0)
+                    existing_ts = int(existing.get("ts") or 0)
+                    incoming_ts = int(result.get("ts") or 0)
                 except (TypeError, ValueError):
-                    age = 999
-                if 0 <= age <= 100:
-                    # Keep the OHLCV provider's own real-time ticks (e.g.
-                    # Twelve Data WS) so the forming candle does not mix two
-                    # spot venues; gold-api remains the fallback when that feed
-                    # is absent or stale.
+                    existing_ts, incoming_ts = 0, 0
+                # Freshest print wins: only store the gold-api tick when it is
+                # newer than the tick already held (e.g. a live Swissquote BBO
+                # tick). Previously any non-gold-api tick blocked gold-api for
+                # 100 s, which let a stale Twelve Data print freeze XAUUSD.
+                if existing_ts >= incoming_ts:
                     continue
             tick = live_feed.store_tick(
                 sym, result["price"], result["ts"], "goldapi"
@@ -364,6 +491,77 @@ async def poll_once() -> int:
         _STATE["last_ok_at"] = int(now)
         _STATE["last_error"] = None
     return stored
+
+
+async def poll_swiss_once() -> int:
+    """Poll Swissquote's public BBO once for watched spot metals + FX pairs.
+
+    Runs on its own fast loop (~2 s) so spot gold and FX ticks stay fresh even
+    when the Twelve Data WebSocket goes quiet between prints. Only the most
+    recently viewed FX/metals symbols are polled (MRU order, bounded), and a
+    small concurrency cap keeps bursts polite.
+    """
+    snapshot = list(_INTERESTS.items())
+    _STATE["last_swiss_poll_at"] = int(time.time())
+    _STATE["swiss_polls"] = int(_STATE.get("swiss_polls") or 0) + 1
+    wanted: List[str] = []
+    for sym, ac in reversed(snapshot):  # most recently viewed first
+        if swiss_instrument(sym, ac) is None:
+            continue
+        wanted.append(sym)
+        if len(wanted) >= SWISS_MAX_SYMBOLS:
+            break
+    _STATE["swiss_symbols"] = len(wanted)
+    if not wanted:
+        return 0
+    sem = asyncio.Semaphore(SWISS_CONCURRENCY)
+
+    async def one(sym: str) -> Optional[Dict[str, Any]]:
+        async with sem:
+            return await _fetch_swissquote(sym)
+
+    results = await asyncio.gather(*(one(s) for s in wanted), return_exceptions=True)
+    stored = 0
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        tick = live_feed.store_tick(
+            result["symbol"],
+            result["price"],
+            result["ts"],
+            "swissquote",
+            bid=result.get("bid"),
+            ask=result.get("ask"),
+        )
+        if tick is not None:
+            stored += 1
+    _STATE["swiss_ticks"] = int(_STATE.get("swiss_ticks") or 0) + stored
+    if stored:
+        _STATE["last_swiss_ok_at"] = int(time.time())
+        _STATE["swiss_error"] = None
+    return stored
+
+
+async def _run_swiss_loop() -> None:
+    while _RUNNING:
+        try:
+            await poll_swiss_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            _STATE["swiss_error"] = type(exc).__name__
+            logger.debug("Swissquote tape poll failed: %s", mask_secret(str(exc)))
+        wake = _SWISS_WAKE
+        try:
+            if wake is not None:
+                await asyncio.wait_for(wake.wait(), timeout=SWISS_POLL_SECONDS)
+                wake.clear()
+            else:
+                await asyncio.sleep(SWISS_POLL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            raise
 
 
 async def _run_loop() -> None:
@@ -389,31 +587,36 @@ async def _run_loop() -> None:
 
 
 async def start() -> bool:
-    """Start the keyless tape poller (no-op in tests or with live data off)."""
-    global _RUNNING, _TASK, _WAKE
+    """Start the keyless tape pollers (no-op in tests or with live data off)."""
+    global _RUNNING, _TASK, _SWISS_TASK, _WAKE, _SWISS_WAKE
     if settings.ENVIRONMENT == "test" or not settings.ENABLE_LIVE_DATA:
         return False
     if _RUNNING and _TASK is not None and not _TASK.done():
         return False
     _RUNNING = True
     _WAKE = asyncio.Event()
+    _SWISS_WAKE = asyncio.Event()
     _TASK = asyncio.create_task(_run_loop(), name="realtime-tape")
-    logger.info("Keyless real-time tape started (CNBC + gold-api)")
+    _SWISS_TASK = asyncio.create_task(_run_swiss_loop(), name="realtime-tape-swissquote")
+    logger.info("Keyless real-time tape started (Swissquote BBO + CNBC + gold-api)")
     return True
 
 
 async def stop() -> None:
-    global _RUNNING, _TASK, _WAKE, _CLIENT, _CLIENT_LOOP
+    global _RUNNING, _TASK, _SWISS_TASK, _WAKE, _SWISS_WAKE, _CLIENT, _CLIENT_LOOP
     _RUNNING = False
-    task = _TASK
+    tasks = [t for t in (_TASK, _SWISS_TASK) if t is not None]
     _TASK = None
-    if task is not None:
+    _SWISS_TASK = None
+    for task in tasks:
         task.cancel()
+    if tasks:
         try:
-            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
         except Exception:
             pass
     _WAKE = None
+    _SWISS_WAKE = None
     client = _CLIENT
     _CLIENT = None
     _CLIENT_LOOP = None
@@ -430,6 +633,8 @@ def clear() -> None:
     _STATE.update({
         "last_poll_at": None, "last_ok_at": None, "last_error": None,
         "polls": 0, "ticks": 0, "cnbc_symbols": 0, "gold_symbols": 0,
+        "swiss_symbols": 0, "swiss_polls": 0, "swiss_ticks": 0,
+        "last_swiss_poll_at": None, "last_swiss_ok_at": None, "swiss_error": None,
     })
 
 
@@ -440,7 +645,14 @@ def status() -> Dict[str, Any]:
         "interests": len(_INTERESTS),
         "max_interests": MAX_INTERESTS,
         "poll_seconds": POLL_SECONDS,
-        "sources": ["cnbc", "goldapi"],
+        "swiss_poll_seconds": SWISS_POLL_SECONDS,
+        "swissquote_running": bool(_RUNNING and _SWISS_TASK is not None and not _SWISS_TASK.done()),
+        "sources": ["swissquote", "cnbc", "goldapi"],
+        "swissquote_symbols": int(_STATE.get("swiss_symbols") or 0),
+        "swissquote_polls": int(_STATE.get("swiss_polls") or 0),
+        "swissquote_ticks": int(_STATE.get("swiss_ticks") or 0),
+        "last_swissquote_ok_at": _STATE.get("last_swiss_ok_at"),
+        "swissquote_error": _STATE.get("swiss_error"),
         "cnbc_symbols": int(_STATE.get("cnbc_symbols") or 0),
         "gold_symbols": int(_STATE.get("gold_symbols") or 0),
         "polls": int(_STATE.get("polls") or 0),
@@ -448,5 +660,9 @@ def status() -> Dict[str, Any]:
         "last_poll_at": _STATE.get("last_poll_at"),
         "last_ok_at": _STATE.get("last_ok_at"),
         "last_error": _STATE.get("last_error"),
-        "note": "Keyless CNBC quote cache + gold-api spot metals; only symbols recently viewed in the chart workspace are polled.",
+        "note": (
+            "Keyless real-time tape: Swissquote public BBO for spot metals + FX "
+            f"(every {SWISS_POLL_SECONDS:g}s), CNBC quote cache, gold-api spot fallback; "
+            "only symbols recently viewed in the chart workspace are polled."
+        ),
     }

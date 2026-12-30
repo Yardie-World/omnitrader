@@ -105,16 +105,16 @@ async def chart_sources(user: User = Depends(get_current_user)):
         },
         {
             "id": "keyless_tape",
-            "label": "Keyless tape (CNBC + gold-api)",
+            "label": "Keyless tape (Swissquote + CNBC + gold-api)",
             "kind": "keyless",
             "asset_classes": ["forex", "stock", "etf", "index", "commodity"],
-            "coverage": "CNBC quote cache (FX majors, indices, futures, US stocks) + gold-api.com spot metals (XAU/XAG/XPT/XPD)",
+            "coverage": "Swissquote public BBO for spot metals + FX (~2 s, real-time timestamps), CNBC quote cache (indices, futures, US stocks, FX fallback) + gold-api.com spot metals fallback (XAU/XAG/XPT/XPD)",
             "configured": True,
             "enabled": live_enabled,
-            "docs": "https://api.gold-api.com",
+            "docs": "https://forex-data-feed.swissquote.com",
             "official": False,
             "policy_blocked": False,
-            "note": "Keyless fallback tape; 8 s polling for symbols on screen.",
+            "note": "Keyless real-time tape: Swissquote BBO polled every ~2 s for on-screen spot metals/FX; CNBC + gold-api every 8 s.",
         },
     ]
     return {
@@ -241,7 +241,7 @@ async def chart_live_status(user: User = Depends(get_current_user)):
 
 @router.get("/tape/status")
 async def chart_tape_status(user: User = Depends(get_current_user)):
-    """Secret-free status of the keyless CNBC + gold-api real-time tape."""
+    """Secret-free status of the keyless Swissquote + CNBC + gold-api tape."""
     from app.services import realtime_tape
 
     return realtime_tape.status()

@@ -162,6 +162,7 @@ export const SOURCE_LABELS: Record<string, string> = {
   binance: 'Binance spot exchange (public WebSocket)',
   bybit: 'Bybit public exchange feed (fallback)',
   okx: 'OKX public exchange feed (fallback)',
+  swissquote: 'Swissquote public BBO (keyless, real-time)',
   cnbc: 'CNBC quote cache (keyless)',
   goldapi: 'gold-api.com spot metals (keyless)',
   openbb: 'OpenBB Platform',

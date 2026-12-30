@@ -131,8 +131,9 @@ DAILY_INTERVALS = ("1d", "1w", "1M")
 # Explicit live-source preference supported by chart panels (multi-chart split
 # view). "auto" keeps the default best-source behaviour; Binance/Bybit/OKX use
 # that venue's own stream + CCXT history; Twelve Data / Finnhub use their
-# vendor WebSockets; "keyless" uses the CNBC + gold-api tape.
-CHART_SOURCE_CHOICES = ("auto", "binance", "bybit", "okx", "twelvedata", "finnhub", "keyless")
+# vendor WebSockets; "swissquote" pins the keyless real-time BBO (~2 s) for
+# spot metals/FX; "keyless" uses the full Swissquote + CNBC + gold-api tape.
+CHART_SOURCE_CHOICES = ("auto", "binance", "bybit", "okx", "twelvedata", "finnhub", "swissquote", "keyless")
 
 
 def _normalize_source_choice(source: Any) -> str:
@@ -568,7 +569,7 @@ def _yahoo_covers(info: Dict[str, Any]) -> bool:
 
 
 def _note_tape_interest(info: Dict[str, Any]) -> None:
-    """Register the symbol with the keyless CNBC/gold-api real-time tape."""
+    """Register the symbol with the keyless Swissquote/CNBC/gold-api real-time tape."""
     try:
         from app.services import realtime_tape
 

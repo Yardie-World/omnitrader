@@ -105,6 +105,118 @@ def test_tape_status_is_secret_free_and_start_noop_in_tests():
     realtime_tape.note_interest("^GSPC", "index")
     out = realtime_tape.status()
     assert out["interests"] == 1
-    assert out["sources"] == ["cnbc", "goldapi"]
+    assert out["sources"] == ["swissquote", "cnbc", "goldapi"]
+    assert out["swiss_poll_seconds"] == 2.0
+    assert out["swissquote_running"] is False
     assert out["running"] is False
     assert asyncio.run(realtime_tape.start()) is False
+
+
+def test_swiss_instrument_maps_metals_and_fx_only():
+    assert realtime_tape.swiss_instrument("XAUUSD") == ("XAU", "USD")
+    assert realtime_tape.swiss_instrument("xau/usd", "forex") == ("XAU", "USD")
+    assert realtime_tape.swiss_instrument("EURUSD=X") == ("EUR", "USD")
+    assert realtime_tape.swiss_instrument("GBPJPY", "forex") == ("GBP", "JPY")
+    # Non-FX asset classes and non-currency symbols are never polled.
+    assert realtime_tape.swiss_instrument("BTCUSDT", "crypto") is None
+    assert realtime_tape.swiss_instrument("AAPL", "stock") is None
+    assert realtime_tape.swiss_instrument("EURUSD", "stock") is None
+    assert realtime_tape.swiss_instrument("^GSPC", "index") is None
+
+
+def test_parse_swissquote_quote_uses_premium_mid_and_ms_timestamp():
+    payload = [
+        {
+            "ts": 1798623580956,
+            "spreadProfilePrices": [
+                {"spreadProfile": "prime", "bid": 3550.0, "ask": 3550.2},
+                {"spreadProfile": "premium", "bid": 3550.2, "ask": 3550.8},
+            ],
+        },
+        {
+            "ts": 1798623580500,
+            "spreadProfilePrices": [
+                {"spreadProfile": "premium", "bid": 3550.1, "ask": 3550.3},
+            ],
+        },
+    ]
+    tick = realtime_tape.parse_swissquote_quote("XAUUSD", payload)
+    assert tick["symbol"] == "XAUUSD"
+    assert tick["source"] == "swissquote"
+    assert tick["ts"] == 1798623580
+    assert tick["price"] == pytest.approx(3550.5)
+    assert tick["bid"] == 3550.2 and tick["ask"] == 3550.8
+    # Malformed / empty responses are ignored instead of producing bad ticks.
+    assert realtime_tape.parse_swissquote_quote("XAUUSD", {"error": "nope"}) is None
+    assert realtime_tape.parse_swissquote_quote("XAUUSD", []) is None
+    assert realtime_tape.parse_swissquote_quote(
+        "XAUUSD", [{"ts": 1798623580956, "spreadProfilePrices": [
+            {"spreadProfile": "premium", "bid": 10.0, "ask": 9.0}]}]
+    ) is None
+
+
+def _swiss_payload(ts_ms: int, bid: float, ask: float):
+    return [{"ts": ts_ms, "spreadProfilePrices": [
+        {"spreadProfile": "premium", "bid": bid, "ask": ask}]}]
+
+
+def test_poll_swiss_once_stores_fx_and_metals_and_skips_others(monkeypatch):
+    now_ms = int(time.time() * 1000)
+    calls = []
+
+    async def fake_fetch(symbol):
+        calls.append(symbol)
+        if symbol == "XAUUSD":
+            return realtime_tape.parse_swissquote_quote(
+                "XAUUSD", _swiss_payload(now_ms, 3550.2, 3550.8)
+            )
+        return realtime_tape.parse_swissquote_quote(
+            symbol, _swiss_payload(now_ms, 1.0610, 1.0612)
+        )
+
+    monkeypatch.setattr(realtime_tape, "_fetch_swissquote", fake_fetch)
+    realtime_tape.note_interest("XAUUSD", "forex")
+    realtime_tape.note_interest("EURUSD", "forex")
+    realtime_tape.note_interest("AAPL", "stock")
+    realtime_tape.note_interest("BTC/USDT", "crypto")
+    stored = asyncio.run(realtime_tape.poll_swiss_once())
+    assert stored == 2
+    assert sorted(calls) == ["EURUSD", "XAUUSD"]
+    tick = live_feed.get_tick("XAUUSD")
+    assert tick["source"] == "swissquote"
+    assert tick["price"] == pytest.approx(3550.5)
+    assert tick["ts"] == now_ms // 1000
+    assert tick["bid"] == 3550.2 and tick["ask"] == 3550.8
+    assert live_feed.get_tick("EURUSD")["price"] == pytest.approx(1.0611)
+    status = realtime_tape.status()
+    assert status["swissquote_symbols"] == 2
+    assert status["swissquote_ticks"] == 2
+    assert status["swissquote_polls"] == 1
+    assert status["last_swissquote_ok_at"] is not None
+
+
+def test_gold_api_replaces_only_stale_non_gold_tick(monkeypatch):
+    now = int(time.time())
+    old_ts = now - 60
+    stale_td = {"symbol": "XAUUSD", "price": 3540.0, "ts": old_ts, "source": "twelvedata"}
+    fresh_gold = {"symbol": "XAUUSD", "price": 3550.5, "ts": now, "source": "goldapi"}
+
+    async def fake_fetch_gold(symbol):
+        return fresh_gold
+
+    async def no_cnbc(mapping):
+        return []
+
+    monkeypatch.setattr(realtime_tape, "_fetch_gold", fake_fetch_gold)
+    monkeypatch.setattr(realtime_tape, "_fetch_cnbc", no_cnbc)
+    realtime_tape.note_interest("XAUUSD", "forex")
+    # A stale Twelve Data print must not block a newer gold-api tick.
+    live_feed.store_tick("XAUUSD", stale_td["price"], stale_td["ts"], "twelvedata")
+    assert asyncio.run(realtime_tape.poll_once()) == 1
+    assert live_feed.get_tick("XAUUSD")["source"] == "goldapi"
+    assert live_feed.get_tick("XAUUSD")["price"] == pytest.approx(3550.5)
+
+    # A fresher live tick (e.g. Swissquote) is never overwritten by gold-api.
+    live_feed.store_tick("XAUUSD", 3551.0, now, "swissquote")
+    assert asyncio.run(realtime_tape.poll_once()) == 0
+    assert live_feed.get_tick("XAUUSD")["source"] == "swissquote"
