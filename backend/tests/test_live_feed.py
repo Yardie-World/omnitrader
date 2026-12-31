@@ -699,6 +699,66 @@ def test_shape_bars_4h_uses_the_session_anchor_for_equities():
     assert [b["time"] for b in shaped] == [bars[0]["time"], bars[0]["time"] + 4 * 3600]
 
 
+def test_shape_bars_45m_resamples_three_15m_bars_with_session_anchor():
+    day = datetime(2026, 12, 16, tzinfo=ET)  # Wednesday
+    start = int(day.replace(hour=9, minute=30).timestamp())
+    bars = [
+        {
+            "time": start + i * 900, "open": 100.0 + i * 0.1, "high": 100.5 + i * 0.1,
+            "low": 99.5 + i * 0.1, "close": 100.1 + i * 0.1, "volume": 10.0,
+        }
+        for i in range(26)  # 09:30 .. 15:45 ET
+    ]
+    shaped = chart_data._shape_bars(bars, "45m", chart_data.CHART_INTERVALS["45m"], _stock_info())
+    assert [b["time"] for b in shaped] == [start + i * 2700 for i in range(9)]
+    assert shaped[0]["open"] == bars[0]["open"]
+    assert shaped[0]["close"] == bars[2]["close"]
+    assert shaped[0]["high"] == max(b["high"] for b in bars[:3])
+    assert shaped[0]["low"] == min(b["low"] for b in bars[:3])
+    assert shaped[0]["volume"] == pytest.approx(30.0)
+    # The final 15:30 bucket only holds the last two 15m bars of the session.
+    assert shaped[-1]["time"] == start + 8 * 2700
+    assert shaped[-1]["close"] == bars[-1]["close"]
+    assert shaped[-1]["volume"] == pytest.approx(20.0)
+
+
+def test_provider_chart_45m_requests_15m_and_resamples(monkeypatch):
+    monkeypatch.setattr(get_settings(), "ENABLE_LIVE_DATA", True)
+    now = int(time.time())
+    base = now - now % 2700  # 42 consecutive 15m bars = 14 full 45m buckets
+    raw = [
+        {"ts": base - 42 * 900 + i * 900, "open": 100.0 + i, "high": 101.0 + i,
+         "low": 99.0 + i, "close": 100.5 + i, "volume": 10.0}
+        for i in range(42)
+    ]
+    seen = {}
+
+    async def fake_call(pid, symbol, provider_interval, start_s, end_s, info, **kwargs):
+        seen["interval"] = provider_interval
+        return raw
+
+    monkeypatch.setattr(providers, "configured_providers", lambda: ["twelvedata"])
+    monkeypatch.setattr(providers, "realtime_providers", lambda: set())
+    monkeypatch.setattr(providers, "provider_supports", lambda *a, **k: True)
+    monkeypatch.setattr(providers, "rate_limit_remaining", lambda pid: 0)
+    monkeypatch.setattr(chart_data, "_PROVIDER_COOLDOWN", {})
+    monkeypatch.setattr(chart_data, "_call_provider", fake_call)
+
+    bars, source, _meta = asyncio.run(chart_data._provider_chart("BTC/USDT", "45m"))
+    assert seen["interval"] == "15m" and source == "twelvedata"
+    assert bars and len(bars) == 14
+    assert all(b["time"] % 2700 == 0 for b in bars)
+    assert bars[0]["time"] == base - 14 * 2700
+    assert bars[-1]["time"] == base - 2700
+    assert bars[0]["open"] == pytest.approx(100.0)
+    assert bars[0]["close"] == pytest.approx(102.5)
+    assert bars[0]["high"] == pytest.approx(103.0)
+    assert bars[0]["low"] == pytest.approx(99.0)
+    assert bars[0]["volume"] == pytest.approx(30.0)
+    assert bars[1]["open"] == pytest.approx(103.0)
+    assert bars[1]["close"] == pytest.approx(105.5)
+
+
 def test_resample_session_bars_keeps_utc_for_non_session_shapes():
     day = datetime(2026, 12, 16, tzinfo=timezone.utc)
     bars = []
@@ -769,11 +829,32 @@ def _intraday_bars(n: int = 30, step: int = 3600, last_ts: int | None = None) ->
 
 @pytest.mark.parametrize(
     "interval,ttl",
-    [("1m", 4), ("5m", 8), ("15m", 12), ("30m", 15), ("1h", 20),
+    [("1m", 4), ("5m", 8), ("15m", 12), ("30m", 15), ("45m", 18), ("1h", 20),
      ("4h", 30), ("1d", 60), ("1w", 300), ("1M", 600)],
 )
 def test_chart_interval_ttls_are_short(interval, ttl):
     assert chart_data.CHART_INTERVALS[interval]["ttl"] == ttl
+
+
+def test_market_data_45m_resamples_15m_bars_and_caps_span():
+    base = 1_800_000_000 - (1_800_000_000 % 2700)
+    raw = [
+        {"ts": base + i * 900, "open": 10.0 + i, "high": 11.0 + i,
+         "low": 9.0 + i, "close": 10.5 + i, "volume": 2.0}
+        for i in range(6)
+    ]
+    out = market_data.MarketDataService._resample_45m(raw)
+    assert [b["ts"] for b in out] == [base, base + 2700]
+    assert out[0]["open"] == 10.0 and out[0]["close"] == 12.5
+    assert out[0]["high"] == 13.0 and out[0]["low"] == 9.0
+    assert out[0]["volume"] == pytest.approx(6.0)
+    assert "T" in out[0]["date"]
+    validate = market_data.MarketDataService.validate_ohlcv_params
+    assert validate("2026-11-15", "2026-12-31", "45m")[2] == "45m"
+    with pytest.raises(ValueError):
+        validate("2026-10-01", "2026-12-31", "45m")
+    synth = market_data.MarketDataService.synthetic_bars("AAPL", "2026-12-01", "2026-12-05", "45m")
+    assert synth and {"date", "open", "high", "low", "close", "volume"} <= set(synth[0])
 
 
 def test_chart_cache_ttl_caps_delayed_and_synthetic(monkeypatch):

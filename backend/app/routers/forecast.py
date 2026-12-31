@@ -25,10 +25,10 @@ router = APIRouter()
 KRONOS_URL = "http://127.0.0.1:6910"
 
 # interval -> lookback window (days) and default forecast horizon (bars)
-_LOOKBACK_DAYS = {"1m": 2, "5m": 5, "15m": 10, "30m": 20, "1h": 30, "4h": 120, "1d": 420, "1w": 1400, "1M": 3000}
-_DEFAULT_HORIZON = {"1m": 15, "5m": 12, "15m": 12, "30m": 12, "1h": 12, "4h": 12, "1d": 10, "1w": 8, "1M": 6}
+_LOOKBACK_DAYS = {"1m": 2, "5m": 5, "15m": 10, "30m": 20, "45m": 30, "1h": 30, "4h": 120, "1d": 420, "1w": 1400, "1M": 3000}
+_DEFAULT_HORIZON = {"1m": 15, "5m": 12, "15m": 12, "30m": 12, "45m": 12, "1h": 12, "4h": 12, "1d": 10, "1w": 8, "1M": 6}
 # pandas Timedelta aliases understood by the sidecar
-_FREQ = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1d", "1w": "7d", "1M": "30d"}
+_FREQ = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "45m": "45min", "1h": "1h", "4h": "4h", "1d": "1d", "1w": "7d", "1M": "30d"}
 
 
 class ForecastRequest(BaseModel):

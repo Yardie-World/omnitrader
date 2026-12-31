@@ -81,7 +81,7 @@ export default function ChartTopBar({
 
   return (
     <div
-      className="flex h-11 flex-shrink-0 items-center gap-1 border-b px-2"
+      className="flex min-h-11 flex-shrink-0 flex-wrap items-center gap-x-1 gap-y-1 border-b px-2 py-1"
       style={{ background: TV.panel, borderColor: TV.border }}
       data-testid="chart-topbar"
     >
@@ -97,7 +97,7 @@ export default function ChartTopBar({
           {symbol}
         </span>
         <span
-          className="hidden max-w-[130px] truncate text-[11px] sm:inline"
+          className="hidden max-w-[130px] truncate text-[11px] min-[1500px]:inline"
           style={{ color: TV.textDim }}
         >
           {payload?.name ?? ''}
@@ -108,12 +108,15 @@ export default function ChartTopBar({
 
       <div className="mx-1 h-5 w-px flex-shrink-0" style={{ background: TV.border }} />
 
-      {/* Timeframes (scroll horizontally when the viewport is narrow) */}
+      {/* Timeframes: never squeezed out by the right-hand readout. Items wrap to
+          a second row instead, and this group scrolls only if the row itself is
+          narrower than the full set of buttons. */}
       <div
-        className="flex min-w-0 items-center gap-0.5 overflow-x-auto"
+        className="flex max-w-full flex-shrink-0 items-center gap-0.5 overflow-x-auto rounded"
         role="group"
         aria-label="Timeframe"
         style={{ scrollbarWidth: 'none' }}
+        data-testid="chart-timeframes"
       >
         {CHART_INTERVALS.map((tf) => {
           const active = tf.value === interval;
@@ -123,6 +126,7 @@ export default function ChartTopBar({
               type="button"
               onClick={() => onIntervalChange(tf.value)}
               aria-pressed={active}
+              title={`${tf.label} timeframe`}
               className="h-7 min-w-[30px] flex-shrink-0 rounded px-1.5 text-[11px] font-semibold transition-colors"
               style={{
                 background: active ? 'rgba(41, 98, 255, 0.22)' : 'transparent',
@@ -200,14 +204,14 @@ export default function ChartTopBar({
         <Plus size={11} style={{ color: TV.textDim }} />
       </button>
 
-      <div className="ml-auto flex flex-shrink-0 items-center gap-1.5">
+      <div className="ml-auto flex max-w-full flex-shrink-0 flex-wrap items-center justify-end gap-1.5">
         {/* Price readout */}
         {payload && quote && (
           <div className="mr-1 flex items-baseline gap-2 whitespace-nowrap">
             <span className="text-[14px] font-bold tabular-nums" style={{ color: priceColor }} data-testid="topbar-price">
               {formatPrice(quote.price, payload.precision)}
             </span>
-            <span className="hidden text-[11px] font-medium tabular-nums sm:inline" style={{ color: priceColor }}>
+            <span className="hidden text-[11px] font-medium tabular-nums xl:inline" style={{ color: priceColor }}>
               {formatSigned(quote.change, payload.precision)} ({formatPct(quote.change_pct)})
             </span>
             <span
@@ -234,7 +238,7 @@ export default function ChartTopBar({
             </span>
             {payload.live_tick && (
               <span
-                className="hidden items-center gap-1 whitespace-nowrap text-[10px] font-medium md:inline-flex"
+                className="hidden items-center gap-1 whitespace-nowrap text-[10px] font-medium 2xl:inline-flex"
                 style={{ color: TV.up }}
                 title={`Live tick from ${dataSourceLabel} · ${timeAgoFromSeconds(dataAge)}`}
                 data-testid="tick-indicator"
@@ -247,7 +251,7 @@ export default function ChartTopBar({
               </span>
             )}
             <span
-              className="hidden items-center gap-1 whitespace-nowrap text-[10px] font-medium lg:inline-flex"
+              className="hidden items-center gap-1 whitespace-nowrap text-[10px] font-medium min-[1700px]:inline-flex"
               style={{ color: streamConnected ? TV.up : TV.textDim }}
               title={
                 streamConnected
@@ -300,7 +304,7 @@ export default function ChartTopBar({
             style={{ color: TV.textDim }}
           >
             <LayoutGrid size={14} />
-            <span className="hidden lg:inline">Split</span>
+            <span className="hidden xl:inline">Split</span>
           </button>
         )}
         <button

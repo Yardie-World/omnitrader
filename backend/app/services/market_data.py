@@ -69,7 +69,7 @@ _SYMBOL_RE = re.compile(r"^[A-Z0-9^][A-Z0-9./=\-^]{0,23}$")
 # Strict OHLCV request bounds: prevents huge synthetic date ranges/CPU abuse
 # and rejects ambiguous date formats (e.g. compact 20240101) at the service
 # boundary before any cache/provider work.
-_ALLOWED_OHLCV_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M"})
+_ALLOWED_OHLCV_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "45m", "1h", "4h", "1d", "1w", "1M"})
 _DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _MIN_OHLCV_DATE = date(1970, 1, 1)
 _MAX_OHLCV_DATE = date(2100, 12, 31)
@@ -78,6 +78,7 @@ _MAX_OHLCV_SPAN_DAYS = {
     "5m": 30,
     "15m": 60,
     "30m": 90,
+    "45m": 60,
     "1h": 366,
     "4h": 731,
     "1d": 365 * 25,
@@ -242,7 +243,7 @@ class MarketDataService:
         clean_interval = (interval or "").strip()
         if clean_interval not in _ALLOWED_OHLCV_INTERVALS:
             raise ValueError(
-                "interval must be one of: 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w, 1M"
+                "interval must be one of: 1m, 5m, 15m, 30m, 45m, 1h, 4h, 1d, 1w, 1M"
             )
         start_s = (start or "").strip()
         end_s = (end or "").strip()
@@ -317,7 +318,7 @@ class MarketDataService:
 
             asset_class = self.classify(symbol)
             ysym = self._yahoo_symbol(symbol, asset_class)
-            yint = {"1d": "1d", "1w": "1wk", "1M": "1mo"}.get(interval, "1d")
+            yint = {"1d": "1d", "1w": "1wk", "1M": "1mo", "15m": "15m"}.get(interval, "1d")
             p1 = int(datetime.fromisoformat(start).replace(tzinfo=timezone.utc).timestamp())
             p2 = int((datetime.fromisoformat(end).replace(tzinfo=timezone.utc) + timedelta(days=1)).timestamp())
             from urllib.parse import quote as _url_quote
@@ -340,9 +341,11 @@ class MarketDataService:
                 o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
                 if None in (o, h, l, c):
                     continue
+                stamp = datetime.utcfromtimestamp(t)
                 bars.append(
                     {
-                        "date": datetime.utcfromtimestamp(t).strftime("%Y-%m-%d"),
+                        "date": stamp.strftime("%Y-%m-%dT%H:%M:%S") if interval == "15m" else stamp.strftime("%Y-%m-%d"),
+                        "ts": int(t),
                         "open": float(o),
                         "high": float(h),
                         "low": float(l),
@@ -468,6 +471,50 @@ class MarketDataService:
                 return bars, pid
         return None, None
 
+    @staticmethod
+    def _resample_45m(bars: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Aggregate 15m bars into UTC-aligned 45-minute buckets (3 × 15m)."""
+        buckets: Dict[int, Dict[str, Any]] = {}
+        for b in bars or []:
+            if not isinstance(b, dict):
+                continue
+            ts = b.get("ts")
+            if ts is None:
+                try:
+                    dt = datetime.fromisoformat(str(b.get("date") or "").replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ts = int(dt.timestamp())
+            try:
+                ts_i = int(ts)
+                o, h, l, c = (float(b[k]) for k in ("open", "high", "low", "close"))
+                v = float(b.get("volume") or 0.0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            bucket = ts_i - (ts_i % 2700)
+            cur = buckets.get(bucket)
+            if cur is None:
+                buckets[bucket] = {"open": o, "high": h, "low": l, "close": c, "volume": v}
+            else:
+                cur["high"] = max(cur["high"], h)
+                cur["low"] = min(cur["low"], l)
+                cur["close"] = c
+                cur["volume"] += v
+        return [
+            {
+                "date": datetime.fromtimestamp(bucket, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+                "ts": bucket,
+                "open": buckets[bucket]["open"],
+                "high": buckets[bucket]["high"],
+                "low": buckets[bucket]["low"],
+                "close": buckets[bucket]["close"],
+                "volume": buckets[bucket]["volume"],
+            }
+            for bucket in sorted(buckets)
+        ]
+
     # ------------------------------------------------------------------ #
     # Synthetic generator (deterministic, regime-switching)
     # ------------------------------------------------------------------ #
@@ -477,7 +524,7 @@ class MarketDataService:
         seed = int(hashlib.sha1(symbol.upper().encode(), usedforsecurity=False).hexdigest()[:8], 16)
         rng = np.random.default_rng(seed)
 
-        freq = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+        freq = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "45m": "45min",
                 "1h": "1h", "4h": "4h", "1d": "1D", "1w": "1W", "1M": "1MS"}.get(interval, "1D")
         # Daily+ series are generated from a fixed epoch and then sliced to the
         # requested window, so the same calendar date always yields the same bar
@@ -763,16 +810,22 @@ class MarketDataService:
             return result
 
         official_only = self.settings.feed_policy == "official"
-        bars, source = await self._fetch_keyed(symbol, asset_class, start, end, interval)
+        # No vendor serves native 45m candles: fetch 15m and aggregate 3 × 15m.
+        fetch_interval = "15m" if interval == "45m" else interval
+        bars, source = await self._fetch_keyed(symbol, asset_class, start, end, fetch_interval)
         if not bars and not official_only:
-            bars = await self._fetch_yahoo(symbol, interval, start, end)
+            bars = await self._fetch_yahoo(symbol, fetch_interval, start, end)
             source = "yahoo" if bars else None
         if not bars and asset_class == "crypto":
-            bars = await self._fetch_ccxt(symbol, interval, start, end)
+            bars = await self._fetch_ccxt(symbol, fetch_interval, start, end)
             source = "ccxt" if bars else None
         if not bars and not official_only and settings.ENABLE_OPENBB:
-            bars = await self._fetch_openbb(symbol, interval, start, end)
+            bars = await self._fetch_openbb(symbol, fetch_interval, start, end)
             source = "openbb" if bars else None
+        if bars and interval == "45m":
+            bars = self._resample_45m(bars)
+            if not bars:
+                source = None
         if not bars:
             bars = self.synthetic_bars(symbol, start, end, interval)
             source = "synthetic"

@@ -133,6 +133,7 @@ export const CHART_INTERVALS: { value: ChartInterval; label: string }[] = [
   { value: '5m', label: '5m' },
   { value: '15m', label: '15m' },
   { value: '30m', label: '30m' },
+  { value: '45m', label: '45m' },
   { value: '1h', label: '1H' },
   { value: '4h', label: '4H' },
   { value: '1d', label: '1D' },
@@ -170,7 +171,7 @@ export const SOURCE_LABELS: Record<string, string> = {
 };
 
 export function intervalSeconds(interval: ChartInterval): number {
-  return { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800, '1M': 2592000 }[interval];
+  return { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '45m': 2700, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800, '1M': 2592000 }[interval];
 }
 
 export function formatPrice(value: number | null | undefined, precision = 2): string {

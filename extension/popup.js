@@ -34,7 +34,7 @@
     footNote: $('footNote'),
   };
 
-  const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M'];
+  const TIMEFRAMES = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
   const DEFAULT_BACKEND = 'http://127.0.0.1:8000';
   const BUILTIN_ORIGINS = new Set(['http://127.0.0.1:8000', 'http://localhost:8000']);
 

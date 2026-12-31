@@ -54,7 +54,7 @@ Lightweight auth/capability probe used by the extension popup.
   "ready": true,
   "paper_only": true,
   "not_investment_advice": true,
-  "timeframes": ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M"],
+  "timeframes": ["1m", "5m", "15m", "30m", "45m", "1h", "4h", "1d", "1w", "1M"],
   "default_timeframes": ["15m", "1h", "4h", "1d"],
   "max_timeframes": 5,
   "horizon_bars": {"default": 5, "min": 1, "max": 30},

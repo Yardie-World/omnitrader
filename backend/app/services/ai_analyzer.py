@@ -33,7 +33,7 @@ from app.utils.security import mask_secret
 
 DEFAULT_TIMEFRAMES: Tuple[str, ...] = ("15m", "1h", "4h", "1d")
 MAX_TIMEFRAMES = 5
-ALLOWED_TIMEFRAMES: Tuple[str, ...] = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M")
+ALLOWED_TIMEFRAMES: Tuple[str, ...] = ("1m", "5m", "15m", "30m", "45m", "1h", "4h", "1d", "1w", "1M")
 FRAME_BARS = 500
 MAX_HORIZON = 30
 FRESH_TICK_SECONDS = 15
@@ -49,7 +49,7 @@ DISCLAIMER = (
 # weight because they are slower-moving and less noisy, but the focus timeframe
 # still contributes so a 15m overlay is not blind to intraday swings.
 _TF_WEIGHTS: Dict[str, float] = {
-    "1m": 0.5, "5m": 0.75, "15m": 1.0, "30m": 1.0,
+    "1m": 0.5, "5m": 0.75, "15m": 1.0, "30m": 1.0, "45m": 1.0,
     "1h": 1.25, "4h": 1.5, "1d": 1.5, "1w": 1.25, "1M": 1.0,
 }
 

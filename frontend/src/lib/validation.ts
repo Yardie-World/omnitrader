@@ -29,7 +29,7 @@ export const symbolSchema = z.string()
 export const dateSchema = z.string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format');
 
-export const intervalSchema = z.enum(['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M']);
+export const intervalSchema = z.enum(['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M']);
 
 // Backtest Schemas
 export const backtestSchema = z.object({

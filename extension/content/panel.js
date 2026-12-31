@@ -5,7 +5,7 @@
   const OT = (globalThis.__otAnalyzer = globalThis.__otAnalyzer || {});
   if (OT.Panel) return;
   const F = OT.fmt;
-  const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M'];
+  const TIMEFRAMES = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
   const EXTRA_CSS = `
 .mini-price { display: none; font-size: 11.5px; font-weight: 700; color: #f5c451; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .wrap.collapsed .mini-price { display: inline; }

@@ -120,6 +120,7 @@ CHART_INTERVALS: Dict[str, Dict[str, Any]] = {
     "5m": {"label": "5m", "yahoo": "5m", "range": "1mo", "seconds": 300, "ttl": 8, "range_days": 35},
     "15m": {"label": "15m", "yahoo": "15m", "range": "1mo", "seconds": 900, "ttl": 12, "range_days": 35},
     "30m": {"label": "30m", "yahoo": "30m", "range": "1mo", "seconds": 1800, "ttl": 15, "range_days": 35},
+    "45m": {"label": "45m", "yahoo": "15m", "range": "1mo", "seconds": 2700, "ttl": 18, "resample": 3, "range_days": 35},
     "1h": {"label": "1H", "yahoo": "60m", "range": "6mo", "seconds": 3600, "ttl": 20, "range_days": 190},
     "4h": {"label": "4H", "yahoo": "60m", "range": "2y", "seconds": 14400, "ttl": 30, "resample": 4, "range_days": 760},
     "1d": {"label": "1D", "yahoo": "1d", "range": "10y", "seconds": 86400, "ttl": 60, "range_days": 3700},
@@ -1647,9 +1648,12 @@ async def _ccxt_chart(
                 break
         else:
             sym = f"{sym}/USDT"
-    tf = interval if interval in ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M") else "1d"
+    # Exchanges do not offer a native 45-minute timeframe: fetch 15m candles
+    # and aggregate them 3-at-a-time into 45m bars below.
+    fetch_interval = "15m" if interval == "45m" else interval
+    tf = fetch_interval if fetch_interval in ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M") else "1d"
     target = max(1, min(int(max_bars or 1000), MAX_CHART_BARS))
-    tf_ms = int(CHART_INTERVALS.get(interval, CHART_INTERVALS["1d"])["seconds"]) * 1000
+    tf_ms = int(CHART_INTERVALS.get(fetch_interval, CHART_INTERVALS["1d"])["seconds"]) * 1000
     exchanges = list(CCXT_EXCHANGES)
     if prefer_exchange:
         wanted = str(prefer_exchange).strip().lower()
@@ -1702,6 +1706,8 @@ async def _ccxt_chart(
                     "time": int(r[0] // 1000), "open": float(r[1]), "high": float(r[2]),
                     "low": float(r[3]), "close": float(r[4]), "volume": float(r[5] or 0.0),
                 })
+            if bars and interval == "45m":
+                bars = resample_bars(bars, int(CHART_INTERVALS["45m"]["seconds"]))
             if bars:
                 _LAST_CCXT_EXCHANGE = label
                 return bars
@@ -2013,9 +2019,10 @@ async def _provider_chart(
     start = end - timedelta(days=days + 10)
     start_s, end_s = start.isoformat(), end.isoformat()
     priority = {pid: idx for idx, pid in enumerate(configured)}
-    # 4H is built by resampling 1H upstream data; Tiingo only serves daily bars
-    # and Alpha Vantage is only requested for native intraday/daily series.
-    provider_interval = "1h" if interval == "4h" else interval
+    # 4H is built by resampling 1H upstream data and 45m from 15m upstream data;
+    # Tiingo only serves daily bars and Alpha Vantage is only requested for
+    # native intraday/daily series.
+    provider_interval = {"4h": "1h", "45m": "15m"}.get(interval, interval)
     # Providers whose data is genuinely real-time (vs delayed free tiers): quote
     # polls prefer them outright and charts use them as the freshness tie-break.
     realtime = providers.realtime_providers()

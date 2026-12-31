@@ -21,7 +21,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   autoDetect: true,
 });
 
-const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M'];
+const TIMEFRAMES = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
 const STORAGE_SETTINGS = 'ot_settings';
 const STORAGE_AUTH = 'ot_auth';
 const ANALYZE_CACHE_TTL_MS = 3000;

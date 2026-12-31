@@ -43,7 +43,7 @@ async def analyzer_analyze(
     ),
     interval: str = Query(
         "15m", max_length=8,
-        description="Focus timeframe: 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w, 1M",
+        description="Focus timeframe: 1m, 5m, 15m, 30m, 45m, 1h, 4h, 1d, 1w, 1M",
     ),
     timeframes: str = Query(
         "", max_length=64,

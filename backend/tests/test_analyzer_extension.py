@@ -119,6 +119,14 @@ def test_popup_html_has_no_inline_script_or_handlers():
     assert "Paper only" in html and "Not investment advice" in html
 
 
+def test_extension_timeframe_lists_include_45m():
+    for name in ("background.js", "popup.js", "content/panel.js"):
+        text = (EXT / name).read_text(encoding="utf-8")
+        assert "'45m'" in text, name
+    html = (EXT / "popup.html").read_text(encoding="utf-8")
+    assert '<option value="45m">45m</option>' in html
+
+
 def test_extension_is_paper_only_and_documented():
     html = (EXT / "popup.html").read_text(encoding="utf-8")
     readme = (EXT / "README.md").read_text(encoding="utf-8")

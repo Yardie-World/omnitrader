@@ -295,6 +295,18 @@ def test_analyze_builds_full_multitimeframe_read(monkeypatch):
         assert needle not in blob
 
 
+def test_analyze_45m_focus_uses_resampled_timeframe(monkeypatch):
+    _patch_feeds(monkeypatch)
+    out = asyncio.run(
+        ai_analyzer.analyze("XAUUSD", "45m", timeframes="45m,1h", include_news=False)
+    )
+    assert out["interval"] == "45m"
+    assert set(out["timeframes"]) == {"45m", "1h"}
+    frame = out["timeframes"]["45m"]
+    assert frame["available"] is True and frame["insufficient_history"] is False
+    assert out["signal"]["summary"]
+
+
 def test_analyze_respects_news_flag_and_missing_data(monkeypatch):
     _patch_feeds(monkeypatch)
 

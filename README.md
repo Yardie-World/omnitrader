@@ -293,7 +293,7 @@ The goal is a **profitable, risk-adjusted edge**, not a magic accuracy number.
   health checks, Makefile, TLS script.
 
 ### Tested
-`936` backend tests (engine determinism, no-look-ahead, causal features, risk
+`942` backend tests (engine determinism, no-look-ahead, causal features, risk
 limits, optimizer weights, ML pipeline, all broker adapters, LLM client + AI
 provider registry (encryption at rest, key redaction, SSRF rules, CRUD,
 ownership isolation, test/probe, agent review), credential storage (masking,
@@ -647,7 +647,7 @@ omnitrader/
 │   │   └── main.py
 │   ├── alembic/           # migrations (portable)
 │   ├── scripts/           # seed_db.py, demo.py
-│   ├── tests/             # pytest suite (936 tests)
+│   ├── tests/             # pytest suite (942 tests)
 │   └── requirements*.txt
 ├── frontend/              # React + Vite + TS
 ├── extension/             # MV3 floating AI Analyzer (Chrome/Edge)

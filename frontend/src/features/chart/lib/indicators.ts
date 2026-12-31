@@ -595,7 +595,7 @@ export function keltner(bars: ChartBar[], period = 20, atrPeriod = 10, mult = 2)
 
 export function shiftBarTime(t: BarTime, interval: ChartInterval, steps: number): BarTime {
   if (typeof t === 'number') {
-    const secs = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800, '1M': 2592000 }[interval];
+    const secs = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '45m': 2700, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800, '1M': 2592000 }[interval];
     return t + secs * steps;
   }
   const [y, m, d] = t.split('-').map(Number);

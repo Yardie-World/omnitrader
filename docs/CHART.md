@@ -119,7 +119,9 @@ Notes:
   `https://api.massive.com` first and falls back to `https://api.polygon.io`;
   existing Polygon keys keep working.
 - **`4h` is built from hourly bars** upstream (resampled client-side to 4-hour
-  buckets), the same way for every provider and for Yahoo.
+  buckets), the same way for every provider and for Yahoo. **`45m`** is built
+  the same way from 15-minute bars (3 × 15m, UTC buckets; 09:30 ET session
+  anchor for US equities).
 - **Yahoo is genuinely global** (keyless, balanced policy only): equities/ETFs
   on worldwide exchanges via suffixes (`.L`, `.DE`, `.PA`, `.T`, `.HK`, `.SS`,
   `.AX`, …), indices (`^GSPC`, `^N225`, `^FTSE`), futures (`GC=F`, `CL=F`),
@@ -248,12 +250,13 @@ Wire format (`ohlcv`):
 ```
 
 - `time` is `YYYY-MM-DD` for `1d`/`1w`/`1M` and a **unix seconds integer** for
-  every intraday interval (including `4h`).
+  every intraday interval (including `45m` and `4h`).
 - `prev_close` is the previous **session** close: Yahoo's meta value when valid,
   otherwise the prior UTC day's close, otherwise the prior bar. Yahoo's
   `chartPreviousClose` (the close before the requested range starts) is never
   used — that bug produced −70 % "daily changes" on 10-year ranges.
-- Intervals: `1m 5m 15m 30m 1h 4h 1d 1w 1M` (`4h` is resampled from `1h`).
+- Intervals: `1m 5m 15m 30m 45m 1h 4h 1d 1w 1M` (`45m` is resampled from `15m`,
+  `4h` from `1h`).
 - `source` is the true upstream id (`polygon`, `twelvedata`, `alpaca`, `tiingo`,
   `alphavantage`, `yahoo`, `ccxt`, `synthetic`); `live` is `true` only when the
   bars are genuine upstream data (never for the simulator). `exchange` carries
@@ -268,7 +271,9 @@ Wire format (`ohlcv`):
 
 - **Top bar**: symbol picker, timeframes, chart type (candles / bars / line /
   area), indicators, alert shortcut, live price + badge, refresh, snapshot,
-  fullscreen. Timeframes scroll horizontally on narrow screens.
+  fullscreen. The timeframe strip keeps its full width (scrolls only when the
+  row itself is narrower than the buttons) and secondary readouts collapse or
+  wrap onto a second row on narrow screens instead of hiding the timeframes.
 - **Drawing toolbar** (left, scrollable groups): cursor, trend, ray, extended
   line, horizontal ray, arrow, horizontal, vertical, rectangle, ellipse,
   parallel channel, Andrew's pitchfork, Fib retracement, trend Fib extension,

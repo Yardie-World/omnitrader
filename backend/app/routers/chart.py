@@ -130,7 +130,7 @@ async def chart_sources(user: User = Depends(get_current_user)):
 @router.get("/ohlcv")
 async def chart_ohlcv(
     symbol: str = Query(..., min_length=1, max_length=32, description="Ticket, e.g. AAPL, BTC/USDT, EURUSD, ^GSPC, GC=F"),
-    interval: str = Query("1d", max_length=8, description="1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w, 1M"),
+    interval: str = Query("1d", max_length=8, description="1m, 5m, 15m, 30m, 45m, 1h, 4h, 1d, 1w, 1M"),
     limit: int = Query(600, ge=10, le=chart_data.MAX_CHART_BARS, description="Maximum number of bars to return"),
     source: str = Query("auto", max_length=24, description="Live source preference: auto, binance, bybit, okx, twelvedata, finnhub, keyless"),
     user: User = Depends(get_current_user),
@@ -175,7 +175,7 @@ async def chart_quotes(
 @router.get("/plan")
 async def chart_plan(
     symbol: str = Query(..., min_length=1, max_length=32, description="Ticker, e.g. AAPL, BTC/USDT, EURUSD"),
-    interval: str = Query("1d", max_length=8, description="1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w, 1M"),
+    interval: str = Query("1d", max_length=8, description="1m, 5m, 15m, 30m, 45m, 1h, 4h, 1d, 1w, 1M"),
     risk_pct: float = Query(1.0, gt=0, le=10, description="Account risk per trade, percent"),
     account_size: float = Query(100_000.0, ge=100, le=1_000_000_000, description="Account equity for sizing"),
     user: User = Depends(get_current_user),
@@ -250,7 +250,7 @@ async def chart_tape_status(user: User = Depends(get_current_user)):
 @router.get("/edge")
 async def chart_edge(
     symbol: str = Query(..., min_length=1, max_length=32, description="Ticker, e.g. XAUUSD, EURUSD, AAPL"),
-    interval: str = Query("1h", max_length=8, description="1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w, 1M"),
+    interval: str = Query("1h", max_length=8, description="1m, 5m, 15m, 30m, 45m, 1h, 4h, 1d, 1w, 1M"),
     horizon: int = Query(5, ge=1, le=30, description="Forward bars used for the historical hit-rate check"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
