@@ -62,6 +62,25 @@ NYSE_HOLIDAYS = frozenset({
     date(2027, 11, 25), date(2027, 12, 24),
 })
 
+# FX / spot-metal full-day holidays (no spot-gold session on these dates):
+# New Year's Day, Good Friday and Christmas Day. Cross-checked against
+# TradingView OANDA:XAUUSD daily sessions 2024-2026, where the missing
+# session keys fall exactly on the eves of these dates. US-only holidays
+# (MLK, Presidents, Memorial, Independence, Labor, Thanksgiving) do not
+# close the OTC spot-gold market and are intentionally absent.
+FX_HOLIDAYS = frozenset({
+    # 2024
+    date(2024, 1, 1), date(2024, 3, 29), date(2024, 12, 25),
+    # 2025
+    date(2025, 1, 1), date(2025, 4, 18), date(2025, 12, 25),
+    # 2026
+    date(2026, 1, 1), date(2026, 4, 3), date(2026, 12, 25),
+    # 2027
+    date(2027, 1, 1), date(2027, 3, 26), date(2027, 12, 25),
+    # 2028
+    date(2028, 1, 1), date(2028, 4, 14), date(2028, 12, 25),
+})
+
 US_INDEX_SYMBOLS = frozenset({
     "^GSPC", "^IXIC", "^DJI", "^RUT", "^NDX", "^MID", "^DJT", "^SOX",
     "^VIX", "^TNX",
@@ -108,19 +127,34 @@ def us_regular_session(now_ts: Optional[int] = None) -> bool:
     return is_us_trading_day(dt.date()) and (9 * 3600 + 30 * 60) <= secs < 16 * 3600
 
 
+def is_fx_trading_day(d: date) -> bool:
+    """True when the OTC FX/spot-metal market holds a session on ``d``."""
+    return d.weekday() < 5 and d not in FX_HOLIDAYS
+
+
 def fx_market_open(now_ts: Optional[int] = None) -> bool:
-    """FX/spot metals: closed Fri 17:00 ET through Sun 17:00 ET."""
+    """FX/spot metals: closed Fri 17:00 ET-Sun 17:00 ET (early Sunday reopen
+    for Monday's session), Mon-Fri 17:00-18:00 ET maintenance breaks and on
+    FX full-day holidays (New Year's Day, Good Friday, Christmas Day)."""
     ts = int(now_ts if now_ts is not None else time.time())
     dt = _et_dt(ts)
     wd = dt.weekday()
     secs = _et_seconds(dt)
+    # Daily maintenance break 17:00-18:00 ET. Sunday's 17:00-18:00 window is
+    # the early FX reopen for Monday's trading day, so it falls through.
+    if 17 * 3600 <= secs < 18 * 3600 and wd != 6:
+        return False
     if wd == 4 and secs >= 17 * 3600:
         return False
     if wd == 5:
         return False
     if wd == 6 and secs < 17 * 3600:
         return False
-    return True
+    if wd == 6 and secs < 18 * 3600:
+        trading_day = dt.date() + timedelta(days=1)
+    else:
+        trading_day = (dt + timedelta(hours=6)).date()
+    return is_fx_trading_day(trading_day)
 
 
 def futures_market_open(now_ts: Optional[int] = None) -> bool:
@@ -188,16 +222,18 @@ def freshness_reference(info: Dict[str, Any], now_ts: Optional[int] = None) -> i
         return ts
 
     if ac == "forex":
-        dt = _et_dt(ts)
-        wd = dt.weekday()
-        secs = _et_seconds(dt)
-        if wd == 4 and secs >= 17 * 3600:
-            return _et_at(dt.date(), 17)
-        if wd == 5:
-            return _et_at(dt.date() - timedelta(days=1), 17)
-        if wd == 6 and secs < 17 * 3600:
-            return _et_at(dt.date() - timedelta(days=2), 17)
-        return ts
+        if fx_market_open(ts):
+            return ts
+        # Closed: the reference is the most recent trading day's 17:00 ET
+        # close (weekends and FX full-day holidays roll back to the last open
+        # trading day, e.g. New Year's Day -> Dec 31 17:00 ET).
+        d = _et_dt(ts).date()
+        while True:
+            if is_fx_trading_day(d):
+                close_ts = _et_at(d, 17)
+                if close_ts <= ts:
+                    return close_ts
+            d -= timedelta(days=1)
 
     if _is_futures(info):
         dt = _et_dt(ts)

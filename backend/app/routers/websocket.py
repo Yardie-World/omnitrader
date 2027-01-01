@@ -173,6 +173,18 @@ def _collect_ticks(symbols: List[Any], last_sent: Dict[str, int]) -> List[Dict[s
             continue
         if now - ts > WS_TICK_MAX_AGE_SECONDS or ts > now + WS_TICK_FUTURE_SKEW_SECONDS:
             continue
+        # Never stream ticks for a closed market (weekends, FX holidays such
+        # as New Year's Day, daily maintenance breaks, US equities after the
+        # close): indicator feeds such as gold-api keep stamping a current
+        # updatedAt on holidays and must not make a closed chart look live.
+        try:
+            from app.services import chart_data
+
+            info = chart_data.describe(sym)
+            if not live_feed.tick_market_open(info, now):
+                continue
+        except Exception:
+            pass
         sent_key = f"{source}|{sym}"
         if ts <= int(last_sent.get(sent_key) or 0):
             continue

@@ -1378,11 +1378,14 @@ def _shape_bars(
     out = bars
     factor = spec.get("resample")
     if factor:
-        anchor_fn = (
-            _us_session_anchor_ts
-            if _bars_look_regular_us_session(out, info)
-            else None
-        )
+        if interval in ("4h", "45m") and _is_spot_gold(info):
+            anchor_fn = _spot_gold_resample_anchor
+        else:
+            anchor_fn = (
+                _us_session_anchor_ts
+                if _bars_look_regular_us_session(out, info)
+                else None
+            )
         out = resample_bars(out, int(spec["seconds"]), anchor_fn=anchor_fn)
     if interval in DAILY_INTERVALS:
         by_date: Dict[str, Dict[str, Any]] = {}
@@ -1826,6 +1829,461 @@ def _covers_requested_history(earliest_ts: int, end, range_days: int) -> bool:
     return earliest_ts <= int(cutoff.timestamp())
 
 
+# --------------------------------------------------------------------------- #
+# Spot gold (XAUUSD): session-aware intraday/daily series from Twelve Data
+# --------------------------------------------------------------------------- #
+_SPOT_GOLD_TD_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "45m", "1h", "4h", "1d"})
+_SPOT_GOLD_RAW_TTL: Dict[str, float] = {
+    "1m": 20.0,
+    "1h": 30.0,
+    "5m": 45.0,
+    "15m": 45.0,
+    "30m": 45.0,
+    "1d": 300.0,
+}
+
+
+def _is_spot_gold(info: Optional[Dict[str, Any]]) -> bool:
+    """True for spot XAU/USD on FX feeds (never COMEX futures ``GC=F``)."""
+    if not isinstance(info, dict):
+        return False
+    sym = str(info.get("symbol") or "").replace("/", "").replace("-", "").upper()
+    ac = str(info.get("asset_class") or "").strip().lower()
+    return ac == "forex" and sym == "XAUUSD"
+
+
+def _spot_gold_session_key_open(ts: int) -> Optional[str]:
+    """XAUUSD session key for ``ts``, or ``None`` while the market is closed.
+
+    Spot-gold trading days follow the 17:00-17:00 ET session used by
+    TradingView: trading day D opens at 18:00 ET on D-1 (after the 17:00-18:00
+    ET maintenance break) and runs to 17:00 ET on D. The session key is the
+    evening date D-1, which matches TradingView's daily-bar timestamp (17:00
+    ET on D-1) and the wire date of our daily bars. The market is closed on
+    weekends and on FX full-day holidays (New Year's Day, Good Friday,
+    Christmas Day), so no session opens on the eve of a holiday.
+    """
+    dt = datetime.fromtimestamp(int(ts), tz=_ET)
+    secs = dt.hour * 3600 + dt.minute * 60 + dt.second
+    if 17 * 3600 <= secs < 18 * 3600:
+        return None
+    trading_day = (dt + timedelta(hours=6)).date()
+    if not live_feed.is_fx_trading_day(trading_day):
+        return None
+    return (trading_day - timedelta(days=1)).isoformat()
+
+
+def _spot_gold_session_open_ts(key: Any) -> Optional[int]:
+    """Epoch seconds for 18:00 ET on a session-key date."""
+    try:
+        d = date.fromisoformat(str(key)[:10])
+    except ValueError:
+        return None
+    return int(datetime(d.year, d.month, d.day, 18, 0, tzinfo=_ET).timestamp())
+
+
+def _spot_gold_session_anchor_ts(key: Any) -> Optional[int]:
+    """Epoch seconds for 17:00 ET on a session-key date (TV 1700-1700 start)."""
+    try:
+        d = date.fromisoformat(str(key)[:10])
+    except ValueError:
+        return None
+    return int(datetime(d.year, d.month, d.day, 17, 0, tzinfo=_ET).timestamp())
+
+
+def _bar_day_key(value: Any) -> Optional[str]:
+    """Date key of a daily bar (ISO string prefix or UTC calendar date)."""
+    if isinstance(value, str):
+        text = value.strip()
+        return text[:10] if len(text) >= 10 else None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(int(value), tz=timezone.utc).date().isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def _canonical_td_raw_rows(rows: Any, interval: str) -> Optional[List[Dict[str, Any]]]:
+    """Validate/normalise raw Twelve Data rows before caching or shaping."""
+    if not isinstance(rows, list) or not rows:
+        return None
+    by_ts: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            ts = int(row["ts"])
+            o = float(row["open"])
+            h = float(row["high"])
+            l = float(row["low"])
+            c = float(row["close"])
+            raw_v = row.get("volume", 0.0)
+            v = 0.0 if raw_v in (None, "") else float(raw_v)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if ts <= 0 or not all(math.isfinite(x) for x in (o, h, l, c, v)):
+            continue
+        if o <= 0 or h <= 0 or l <= 0 or c <= 0 or v < 0:
+            continue
+        entry: Dict[str, Any] = {
+            "ts": ts,
+            "open": o,
+            "high": max(h, o, l, c),
+            "low": min(l, o, h, c),
+            "close": c,
+            "volume": v,
+        }
+        if interval == "1d":
+            d = str(row.get("date") or "")[:10]
+            if not d:
+                d = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+            entry["date"] = d
+        by_ts[ts] = entry
+    if len(by_ts) < 2:
+        return None
+    out = [by_ts[k] for k in sorted(by_ts)]
+    if interval == "1d":
+        dates: List[date] = []
+        for b in out:
+            try:
+                dates.append(datetime.strptime(b["date"], "%Y-%m-%d").date())
+            except (TypeError, ValueError):
+                return None
+        if any(b <= a for a, b in zip(dates, dates[1:])):
+            return None
+        gaps = sorted((b - a).days for a, b in zip(dates, dates[1:]))
+        if not gaps or gaps[len(gaps) // 2] > 7:
+            return None
+        return out
+    step = int(CHART_INTERVALS[interval]["seconds"])
+    if not _intraday_cadence_ok([{"time": b["ts"]} for b in out], step):
+        return None
+    return out
+
+
+async def _fetch_raw_td_spot_gold(
+    symbol: str, interval: str, *, allow_fetch: bool = True
+) -> Optional[List[Dict[str, Any]]]:
+    """Fetch (unbounded 5000 rows) and cache a validated raw Twelve Data series."""
+    key = f"raw:td:xau:{symbol}:{interval}"
+    cached = _cache_get(key)
+    if isinstance(cached, list) and cached:
+        return cached
+    if not allow_fetch:
+        return None
+    try:
+        rows = await providers.twelvedata_ohlcv(symbol, interval, asset_class="forex")
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None
+    canonical = _canonical_td_raw_rows(rows, interval)
+    if not canonical:
+        return None
+    _cache_set(key, canonical, _SPOT_GOLD_RAW_TTL.get(interval, 45.0))
+    return canonical
+
+
+def _spot_gold_aligned_1m(raw_1m: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Twelve Data 1m bars re-stamped to bar-open time (ts - 60s) minus break.
+
+    Rows stamped while the market is closed (weekend, Friday evening,
+    Mon-Thu maintenance break) are dropped, matching the spot-gold session
+    schedule TradingView uses. The aligned 18:00 bucket (raw 18:01) is also
+    dropped: the reopen minute is the last break print and showed a recurring
+    price spike; the bucket is rebuilt from the kept 18:01+ minutes.
+    """
+    out: List[Dict[str, Any]] = []
+    for r in raw_1m:
+        t = int(r["ts"]) - 60
+        if _spot_gold_session_key_open(t) is None:
+            continue
+        dt = datetime.fromtimestamp(t, tz=_ET)
+        mins = dt.hour * 60 + dt.minute
+        if 17 * 60 <= mins < 18 * 60 + 1:
+            continue
+        out.append({
+            "time": t,
+            "open": float(r["open"]),
+            "high": float(r["high"]),
+            "low": float(r["low"]),
+            "close": float(r["close"]),
+            "volume": float(r.get("volume") or 0.0),
+        })
+    out.sort(key=lambda b: b["time"])
+    return out
+
+
+def _spot_gold_native_intraday(
+    raw_rows: List[Dict[str, Any]], bucket_seconds: int = 60
+) -> List[Dict[str, Any]]:
+    """Native TD intraday bars restricted to open-market session bars.
+
+    ``_spot_gold_session_key_open`` drops the Mon-Thu 17:00-17:59 maintenance
+    hour, Friday >=17:00 and the weekend; the 18:00 reopen bars are real and
+    kept (verified against TradingView 5m/15m/1h bars, which include them).
+    """
+    out: List[Dict[str, Any]] = []
+    for r in raw_rows:
+        t = int(r["ts"])
+        if _spot_gold_session_key_open(t) is None:
+            continue
+        out.append({
+            "time": t,
+            "open": float(r["open"]),
+            "high": float(r["high"]),
+            "low": float(r["low"]),
+            "close": float(r["close"]),
+            "volume": float(r.get("volume") or 0.0),
+        })
+    out.sort(key=lambda b: b["time"])
+    return out
+
+
+def _spot_gold_resample_anchor(ts: int) -> Optional[int]:
+    """17:00 ET session-boundary anchor for spot-gold 4h/45m resampling.
+
+    TradingView aligns OANDA:XAUUSD 240m candles to its 17:00 ET session
+    boundary (17:00, 21:00, 01:00, 05:00, 09:00, 13:00 ET) and its 45m
+    candles likewise to 17:00 ET (17:00, 17:45, 18:30, ... ET). The 17:00
+    bucket is empty during the 17:00-18:00 ET break (resample_bars skips
+    empty buckets) and the first bucket carries only the open hours from
+    18:00 ET, matching TradingView exactly.
+    """
+    t = int(ts)
+    dt = datetime.fromtimestamp(t, tz=_ET)
+    secs = dt.hour * 3600 + dt.minute * 60 + dt.second
+    if 17 * 3600 <= secs < 18 * 3600:
+        # A bar stamped inside the 17:00-18:00 ET break belongs to the
+        # session that opens at 18:00 ET the same date (its 4h bucket starts
+        # at 17:00 ET), provided the next trading day is a real session.
+        d = dt.date()
+        if live_feed.is_fx_trading_day(d + timedelta(days=1)):
+            return int(datetime(d.year, d.month, d.day, 17, 0, tzinfo=_ET).timestamp())
+        return None
+    key = _spot_gold_session_key_open(t)
+    if key is None:
+        return None
+    return _spot_gold_session_anchor_ts(key)
+
+
+def _spot_gold_merge_intraday(
+    native: List[Dict[str, Any]], aligned_1m: List[Dict[str, Any]], step: int
+) -> List[Dict[str, Any]]:
+    """Keep older native bars, append aligned-1m tail from the first tail bucket."""
+    tail = resample_bars(aligned_1m, step)
+    if not tail:
+        return native
+    first_tail = int(tail[0]["time"])
+    older = [b for b in native if int(b["time"]) < first_tail]
+    merged = older + tail
+    merged.sort(key=lambda b: int(b["time"]))
+    return merged
+
+
+def _spot_gold_1h_sessions(raw_1h: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    sessions: Dict[str, Dict[str, Any]] = {}
+    for r in raw_1h:
+        t = int(r["ts"])
+        key = _spot_gold_session_key_open(t)
+        if key is None:
+            continue
+        if datetime.fromtimestamp(t, tz=_ET).hour == 18:
+            continue
+        cur = sessions.get(key)
+        if cur is None:
+            sessions[key] = {
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": float(r.get("volume") or 0.0),
+                "n": 1,
+            }
+        else:
+            cur["high"] = max(cur["high"], float(r["high"]))
+            cur["low"] = min(cur["low"], float(r["low"]))
+            cur["close"] = float(r["close"])
+            cur["volume"] += float(r.get("volume") or 0.0)
+            cur["n"] += 1
+    return sessions
+
+
+def _spot_gold_1m_sessions(aligned_1m: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    sessions: Dict[str, Dict[str, Any]] = {}
+    for b in aligned_1m:
+        t = int(b["time"])
+        dt = datetime.fromtimestamp(t, tz=_ET)
+        key = (dt - timedelta(hours=18)).date().isoformat()
+        cur = sessions.get(key)
+        if cur is None:
+            sessions[key] = {
+                "open": float(b["open"]),
+                "high": float(b["high"]),
+                "low": float(b["low"]),
+                "close": float(b["close"]),
+                "volume": float(b.get("volume") or 0.0),
+                "n": 1,
+                "first_secs": dt.hour * 3600 + dt.minute * 60 + dt.second,
+            }
+        else:
+            cur["high"] = max(cur["high"], float(b["high"]))
+            cur["low"] = min(cur["low"], float(b["low"]))
+            cur["close"] = float(b["close"])
+            cur["volume"] += float(b.get("volume") or 0.0)
+            cur["n"] += 1
+    return sessions
+
+
+def _spot_gold_daily_eligible(
+    key: str,
+    sessions_1m: Dict[str, Dict[str, Any]],
+    latest_1m_key: Optional[str],
+) -> bool:
+    src = sessions_1m.get(key)
+    if not src:
+        return False
+    if int(src.get("n") or 0) >= 1300:
+        return True
+    if key == latest_1m_key:
+        first_secs = int(src.get("first_secs") or 0)
+        return 18 * 3600 <= first_secs <= 18 * 3600 + 15 * 60
+    return False
+
+
+def _spot_gold_hybrid_daily(
+    raw_1h: List[Dict[str, Any]],
+    raw_1m: Optional[List[Dict[str, Any]]],
+    raw_1d: Optional[List[Dict[str, Any]]],
+) -> Optional[List[Dict[str, Any]]]:
+    """Session daily bars: native 1h base patched with aligned 1m, plus older 1d."""
+    sessions_1h = _spot_gold_1h_sessions(raw_1h)
+    if not sessions_1h:
+        return None
+    aligned = _spot_gold_aligned_1m(raw_1m) if raw_1m else []
+    sessions_1m = _spot_gold_1m_sessions(aligned) if aligned else {}
+    latest_1m_key = max(sessions_1m) if sessions_1m else None
+    oldest_1h_key = min(sessions_1h)
+
+    native_old: Dict[str, Dict[str, Any]] = {}
+    if raw_1d:
+        for r in raw_1d:
+            d = str(r.get("date") or "")[:10]
+            try:
+                day = datetime.strptime(d, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if not live_feed.is_fx_trading_day(day):
+                # Twelve Data's 24/7 feed emits flat/indicative rows on FX
+                # holidays; they are not real spot-gold sessions.
+                continue
+            key = (day - timedelta(days=1)).isoformat()
+            if key >= oldest_1h_key:
+                continue
+            open_ts = _spot_gold_session_open_ts(key)
+            if open_ts is None:
+                continue
+            native_old[key] = {
+                "ts": open_ts,
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": float(r.get("volume") or 0.0),
+            }
+
+    keys = sorted(set(native_old) | set(sessions_1h))
+    rows: List[Dict[str, Any]] = []
+    prev_close: Optional[float] = None
+    for key in keys:
+        if key in sessions_1h:
+            h = sessions_1h[key]
+            open_ts = _spot_gold_session_open_ts(key)
+            if open_ts is None:
+                continue
+            if _spot_gold_daily_eligible(key, sessions_1m, latest_1m_key):
+                src = sessions_1m[key]
+                o = float(src["open"])
+                hh = float(src["high"])
+                ll = float(src["low"])
+                c = float(src["close"])
+                vol = float(src.get("volume") or 0.0)
+            else:
+                hh = float(h["high"])
+                ll = float(h["low"])
+                # Unpatched sessions use the prior close for continuity, but
+                # the 18:00 ET reopen hour is excluded from the 1h base (TD's
+                # opening hour carries a break-price spike), so a gap can put
+                # prev_close outside this session's range. Clamp it into
+                # [low, high] so every OHLC bar stays internally consistent.
+                o = (
+                    min(max(float(prev_close), ll), hh)
+                    if prev_close is not None
+                    else float(h["open"])
+                )
+                c = float(h["close"])
+                vol = float(h.get("volume") or 0.0)
+            bar = {
+                "ts": open_ts,
+                "open": o,
+                "high": hh,
+                "low": ll,
+                "close": c,
+                "volume": vol,
+            }
+        else:
+            bar = dict(native_old[key])
+        rows.append(bar)
+        prev_close = float(bar["close"])
+    return rows or None
+
+
+async def _spot_gold_td_chart(
+    symbol: str, chart_interval: str, provider_interval: str, *, bounded: bool = False
+) -> Optional[List[Dict[str, Any]]]:
+    if chart_interval not in _SPOT_GOLD_TD_INTERVALS:
+        return None
+    if chart_interval == "1m":
+        raw_1m = await _fetch_raw_td_spot_gold(symbol, "1m")
+        if not raw_1m:
+            return None
+        aligned = _spot_gold_aligned_1m(raw_1m)
+        return aligned or None
+    if chart_interval in ("5m", "15m", "30m", "45m", "1h", "4h"):
+        native_interval = {"45m": "15m", "4h": "1h"}.get(chart_interval, chart_interval)
+        step = int(CHART_INTERVALS[provider_interval]["seconds"])
+        raw_1m, native_raw = await asyncio.gather(
+            _fetch_raw_td_spot_gold(symbol, "1m"),
+            _fetch_raw_td_spot_gold(symbol, native_interval),
+        )
+        if not raw_1m:
+            return None
+        aligned = _spot_gold_aligned_1m(raw_1m)
+        if not aligned:
+            return None
+        native = _spot_gold_native_intraday(native_raw, step) if native_raw else []
+        merged = _spot_gold_merge_intraday(native, aligned, step)
+        return merged or None
+    if chart_interval == "1d":
+        if bounded:
+            raw_1m = await _fetch_raw_td_spot_gold(symbol, "1m", allow_fetch=False)
+            raw_1h, raw_1d = await asyncio.gather(
+                _fetch_raw_td_spot_gold(symbol, "1h"),
+                _fetch_raw_td_spot_gold(symbol, "1d"),
+            )
+        else:
+            raw_1m, raw_1h, raw_1d = await asyncio.gather(
+                _fetch_raw_td_spot_gold(symbol, "1m"),
+                _fetch_raw_td_spot_gold(symbol, "1h"),
+                _fetch_raw_td_spot_gold(symbol, "1d"),
+            )
+        if not raw_1h:
+            return None
+        return _spot_gold_hybrid_daily(raw_1h, raw_1m, raw_1d)
+    return None
+
+
 async def _call_provider(
     pid: str,
     symbol: str,
@@ -1836,6 +2294,7 @@ async def _call_provider(
     *,
     bounded: bool = False,
     compact: bool = False,
+    chart_interval: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Dispatch one keyed provider call (kept separate so it can be time-boxed).
 
@@ -1849,6 +2308,12 @@ async def _call_provider(
     if pid == "polygon":
         return await providers.polygon_ohlcv(symbol, start_s, end_s, provider_interval)
     if pid == "twelvedata":
+        if chart_interval in _SPOT_GOLD_TD_INTERVALS and _is_spot_gold(info):
+            special = await _spot_gold_td_chart(
+                symbol, chart_interval, provider_interval, bounded=bounded
+            )
+            if special:
+                return special
         if bounded:
             return await providers.twelvedata_ohlcv(
                 symbol, provider_interval, asset_class=info["asset_class"], start=start_s, end=end_s
@@ -1941,6 +2406,7 @@ async def _call_provider_guarded(
     bounded: bool = False,
     compact: bool = False,
     timeout: float,
+    chart_interval: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Call a keyed provider behind its shared gate with a total deadline.
 
@@ -1960,7 +2426,7 @@ async def _call_provider_guarded(
             started = True
             return await _call_provider(
                 pid, symbol, provider_interval, start_s, end_s, info,
-                bounded=bounded, compact=compact,
+                bounded=bounded, compact=compact, chart_interval=chart_interval,
             )
 
     try:
@@ -2076,6 +2542,10 @@ async def _provider_chart(
                 continue
             ts = b.get("ts")
             if ts is None:
+                # Spot-gold intraday helpers already emit bar-open ``time``
+                # epochs; prefer that over treating the bar as a date row.
+                ts = b.get("time")
+            if ts is None:
                 try:
                     ts = int(
                         datetime.strptime(str(b.get("date"))[:10], "%Y-%m-%d")
@@ -2146,7 +2616,7 @@ async def _provider_chart(
             per_call = max(0.05, min(PROVIDER_CALL_TIMEOUT, deadline - time.monotonic()))
             calls.append(_call_provider_guarded(
                 pid, symbol, provider_interval, start_s, end_s, info,
-                bounded=bounded, timeout=per_call,
+                bounded=bounded, timeout=per_call, chart_interval=interval,
             ))
         gathered = await asyncio.gather(*calls, return_exceptions=True) if calls else []
         for pid, raw in zip(wanted, gathered):
@@ -2192,6 +2662,7 @@ async def _provider_chart(
             task = asyncio.create_task(_call_provider_guarded(
                 pid, symbol, provider_interval, start_s, end_s, info,
                 bounded=bounded, compact=True, timeout=timeout,
+                chart_interval=interval,
             ))
             tasks[task] = pid
         pending = set(tasks)
@@ -2569,6 +3040,16 @@ def _build_payload(
         )
     except (TypeError, ValueError):
         latest_ts = int(time.time())
+    if interval == "1d" and _is_spot_gold(info):
+        # Spot-gold daily bars are sessions keyed by their 18:00 ET open; the
+        # wire format only carries the session-key date, so recover the real
+        # session-open timestamp for the freshness comparison below. Using UTC
+        # midnight of the key date made the live session look ~10-24h older
+        # than it is and falsely flagged it delayed.
+        last_key = _bar_day_key(last.get("time"))
+        session_open_ts = _spot_gold_session_open_ts(last_key) if last_key else None
+        if session_open_ts is not None:
+            latest_ts = session_open_ts
     now_ts = int(time.time())
     age_seconds = max(0, now_ts - latest_ts)
     bar_seconds = int(CHART_INTERVALS.get(interval, {}).get("seconds") or 86400)
@@ -2704,6 +3185,69 @@ async def _ensure_current_session_bar(
         return
     now = now or datetime.now(timezone.utc)
     now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    if _is_spot_gold(info):
+        # Spot gold daily bars are 18:00 ET sessions: append the live session's
+        # forming bar from the latest real tick when the feed has not printed
+        # the new session yet. Closed/break periods leave the series untouched.
+        now_ts = int(now.timestamp())
+        session_key = _spot_gold_session_key_open(now_ts)
+        if session_key is None:
+            return
+        last_key = _bar_day_key(bars[-1].get("time"))
+        if last_key is None or last_key >= session_key:
+            return
+        tick = live_feed.get_tick_for_source(info.get("symbol") or "", None)
+        if not isinstance(tick, dict):
+            return
+        try:
+            price = float(tick.get("price") or 0.0)
+            tick_ts = int(tick.get("ts") or 0)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(price) or price <= 0 or tick_ts <= 0:
+            return
+        if not live_feed.is_tick_usable(tick, info, 86400, now_ts):
+            return
+        if _spot_gold_session_key_open(tick_ts) != session_key:
+            return
+        precision = int(payload.get("precision") or 2)
+        old_close = _positive_float(bars[-1].get("close")) or price
+        open_px = round(old_close, precision)
+        tick_high = _positive_float(tick.get("high"))
+        tick_low = _positive_float(tick.get("low"))
+        high_px = round(max(open_px, price, tick_high or 0.0), precision)
+        low_px = round(min(open_px, price, tick_low or price), precision)
+        try:
+            vol = float(tick.get("volume") or 0.0)
+        except (TypeError, ValueError):
+            vol = 0.0
+        if not math.isfinite(vol) or vol < 0:
+            vol = 0.0
+        new_last = {
+            "time": session_key,
+            "open": open_px,
+            "high": high_px,
+            "low": low_px,
+            "close": round(price, precision),
+            "volume": vol,
+        }
+        payload["bars"] = [*bars, new_last]
+        q = dict(payload.get("quote") or {})
+        q["price"] = new_last["close"]
+        q["prev_close"] = open_px
+        q["change"] = round(price - old_close, precision)
+        q["change_pct"] = round((price - old_close) / old_close * 100.0, 4) if old_close else 0.0
+        q["open"] = open_px
+        q["high"] = high_px
+        q["low"] = low_px
+        q["volume"] = vol
+        q["source"] = str(tick.get("source") or q.get("source") or "live")
+        q["updated_at"] = tick_ts
+        payload["quote"] = q
+        payload["live_session_bar"] = True
+        payload["age_seconds"] = 0
+        payload["delayed"] = False
+        return
     asset_class = str(info.get("asset_class") or "")
     # US/global equities have no session on weekends: a "today" bar would be a
     # fabricated flat candle TradingView does not draw either. Crypto trades
@@ -2824,6 +3368,7 @@ def _apply_live_tick(
     new_last = dict(old_last)
     old_last_close = _positive_float(old_last.get("close")) or px
     prev_close = _positive_float(quote.get("prev_close"))
+    spot_gold_new_session_vol: Optional[float] = None
 
     if interval not in DAILY_INTERVALS:
         last_open = _bar_time_seconds(old_last.get("time"))
@@ -2860,6 +3405,57 @@ def _apply_live_tick(
                 "volume": 0.0,
             }
             new_bars.append(new_last)
+    elif interval == "1d" and _is_spot_gold(info):
+        # Spot-gold daily bars are sessions keyed by their 18:00 ET open. Ignore
+        # ticks from a closed/break window or another session; update the
+        # forming session bar in place or open the new session from the prior
+        # session close (with the tick's high/low/volume when provided).
+        now_key = _spot_gold_session_key_open(now)
+        if now_key is None:
+            return payload
+        tick_key = _spot_gold_session_key_open(tick_ts)
+        if tick_key is None or tick_key != now_key:
+            return payload
+        last_key = _bar_day_key(old_last.get("time"))
+        if last_key is None or tick_key < last_key:
+            return payload
+        tick_high = _positive_float((tick or {}).get("high"))
+        tick_low = _positive_float((tick or {}).get("low"))
+        try:
+            tick_vol = float((tick or {}).get("volume") or 0.0)
+        except (TypeError, ValueError):
+            tick_vol = 0.0
+        if not math.isfinite(tick_vol) or tick_vol < 0:
+            tick_vol = 0.0
+        if tick_key == last_key:
+            new_last["high"] = round(
+                max(_positive_float(old_last.get("high")) or px, px, tick_high or 0.0),
+                precision,
+            )
+            new_last["low"] = round(
+                min(_positive_float(old_last.get("low")) or px, px, tick_low or px),
+                precision,
+            )
+            new_last["close"] = px
+            new_bars[-1] = new_last
+            if prev_close is None or prev_close <= 0:
+                if len(bars) >= 2:
+                    prev_close = _positive_float(bars[-2].get("close"))
+                if prev_close is None or prev_close <= 0:
+                    prev_close = _positive_float(old_last.get("open"))
+        else:
+            open_px = round(old_last_close, precision)
+            new_last = {
+                "time": tick_key,
+                "open": open_px,
+                "high": round(max(open_px, px, tick_high or 0.0), precision),
+                "low": round(min(open_px, px, tick_low or px), precision),
+                "close": px,
+                "volume": tick_vol,
+            }
+            new_bars.append(new_last)
+            prev_close = old_last_close
+            spot_gold_new_session_vol = tick_vol
     else:
         if interval != "1d":
             return payload
@@ -2940,6 +3536,8 @@ def _apply_live_tick(
         "updated_at": tick_ts,
         "source": tick_source,
     })
+    if spot_gold_new_session_vol is not None:
+        quote["volume"] = spot_gold_new_session_vol
     out = {**payload, "bars": new_bars, "quote": quote}
     out.update({
         "live_tick": True,
@@ -2983,10 +3581,41 @@ def _apply_tick_to_quote_row(
         return row
     precision = int(row.get("precision") or 2)
     px = round(price, precision)
-    prev = _positive_float(row.get("prev_close"))
-    if prev is None or prev <= 0:
-        prev = _positive_float(row.get("price")) or px
     tick_source = str((tick or {}).get("source") or "live")
+    tick_vol_raw = (tick or {}).get("volume")
+    try:
+        tick_vol: Optional[float] = (
+            float(tick_vol_raw) if tick_vol_raw is not None else None
+        )
+    except (TypeError, ValueError):
+        tick_vol = None
+    if tick_vol is not None and (not math.isfinite(tick_vol) or tick_vol < 0):
+        tick_vol = None
+    spot_gold = _is_spot_gold(info)
+    session_key: Optional[str] = None
+    rollover = False
+    if spot_gold:
+        # Spot-gold quotes are daily sessions keyed at 18:00 ET. Closed/break
+        # ticks are ignored, a tick from another session than "now" is ignored,
+        # and a newer session rolls the daily change over to the prior close.
+        now_key = _spot_gold_session_key_open(now)
+        if now_key is None:
+            return row
+        tick_key = _spot_gold_session_key_open(tick_ts)
+        if tick_key is None or tick_key != now_key:
+            return row
+        raw_session = row.get("session_date")
+        row_session = raw_session.strip()[:10] if isinstance(raw_session, str) else ""
+        if row_session:
+            if tick_key < row_session:
+                return row
+            rollover = tick_key > row_session
+        session_key = tick_key
+    prev = _positive_float(row.get("prev_close"))
+    if spot_gold and rollover:
+        prev = _positive_float(row.get("price")) or px
+    elif prev is None or prev <= 0:
+        prev = _positive_float(row.get("price")) or px
     out = dict(row)
     out.update({
         "price": px,
@@ -3003,8 +3632,18 @@ def _apply_tick_to_quote_row(
         "tick_at": tick_ts,
         "tick_age_seconds": max(0, now - tick_ts),
     })
+    if spot_gold:
+        out["prev_close"] = round(prev, precision)
+        out["session_date"] = session_key
+        if tick_vol is not None:
+            out["volume"] = tick_vol
+        elif rollover:
+            out["volume"] = 0.0
     spark = list(row.get("spark") or [])
-    if spark:
+    if spot_gold and rollover:
+        spark.append(round(px, 6))
+        spark = spark[-22:]
+    elif spark:
         spark[-1] = round(px, 6)
     else:
         spark = [round(px, 6)]
@@ -3275,11 +3914,15 @@ async def _fetch_quote(symbol: str, source: str = "auto") -> Optional[Dict[str, 
             "stale": bool(payload.get("stale")),
             "market_closed": bool(payload.get("market_closed")),
             "updated_at": int(q.get("updated_at") or payload.get("fetched_at") or time.time()),
-            "spark": [round(float(b["close"]), 6) for b in bars[-22:]],
+            "spark": [round(float(b["close"]), 6) for b in payload["bars"][-22:]],
             "precision": payload["precision"],
             "currency": payload["currency"],
             "source_preference": source_pref,
         }
+        if _is_spot_gold(info):
+            last_key = _bar_day_key(payload["bars"][-1].get("time")) if payload["bars"] else None
+            if last_key:
+                row["session_date"] = last_key
         if not live:
             quote_ttl = 5.0
         elif row["delayed"]:

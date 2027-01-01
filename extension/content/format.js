@@ -6,6 +6,7 @@
   if (OT.fmt) return;
 
   const SOURCE_LABELS = {
+    host_page: 'Host chart page',
     swissquote: 'Swissquote BBO',
     goldapi: 'gold-api',
     cnbc: 'CNBC',

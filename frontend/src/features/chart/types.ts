@@ -135,6 +135,8 @@ export interface WatchQuote {
   delayed?: boolean;
   market_closed?: boolean;
   updated_at?: number;
+  /** Spot-gold session key (18:00 ET session open date) for XAUUSD rows. */
+  session_date?: string;
 }
 
 export interface ScreenerRow {

@@ -217,7 +217,7 @@
       if (resp.authenticated) {
         authenticated = true;
         lines.push('Signed in' + (resp.username ? ' as ' + resp.username : '') + '.');
-        lines.push('Analyzer endpoint ready.');
+        lines.push('Host-feed analyzer endpoint ready.');
         setStatus(els.connStatus, lines.join(' '), 'ok');
       } else if (resp.authError) {
         authenticated = false;
@@ -267,7 +267,7 @@
       authenticated = true;
       settings.backendUrl = backendUrl;
       renderAuth();
-      setStatus(els.connStatus, 'Signed in' + (resp.username ? ' as ' + resp.username : '') + '. Analyzer ready.', 'ok');
+      setStatus(els.connStatus, 'Signed in' + (resp.username ? ' as ' + resp.username : '') + '. Host-feed analyzer ready.', 'ok');
       panelState = await sendPanelCommand('status');
       renderTabState();
       if (panelState && panelState.ok) await sendPanelCommand('refresh');

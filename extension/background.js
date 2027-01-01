@@ -9,8 +9,9 @@
  * session, access restricted to trusted extension contexts) and is never
  * returned to content scripts or written into any page DOM. All backend calls
  * are read-only: login, health/capability checks and the paper-only
- * /api/analyzer/analyze endpoint. No trading or execution endpoint is ever
- * called.
+ * /api/analyzer/host-analyze endpoint, which analyzes ONLY the host chart
+ * page snapshot captured by the extension. The backend's own-feed analyzer
+ * endpoint is never called and no trading or execution endpoint is ever called.
  */
 
 const DEFAULT_SETTINGS = Object.freeze({
@@ -24,14 +25,12 @@ const DEFAULT_SETTINGS = Object.freeze({
 const TIMEFRAMES = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
 const STORAGE_SETTINGS = 'ot_settings';
 const STORAGE_AUTH = 'ot_auth';
-const ANALYZE_CACHE_TTL_MS = 3000;
-const MAX_ANALYZE_CACHE = 24;
 const REQUEST_TIMEOUT_MS = 25000;
 const HEALTH_TIMEOUT_MS = 8000;
 const MAX_ERROR_DETAIL = 180;
-
-const analyzeCache = new Map(); // cacheKey -> { at, data }
-const inflight = new Map(); // cacheKey -> Promise<result>
+// Mirrors host_analyzer.MAX_CAPTURE_BYTES: snapshots above this are rejected
+// by the backend with HTTP 413, so refuse locally before sending.
+const MAX_HOST_BODY_BYTES = 1500000;
 
 function normalizeBackendUrl(raw) {
   let text = String(raw == null ? '' : raw).trim();
@@ -159,6 +158,7 @@ function httpError(status, body, fallback) {
   if (status === 401) return 'Session expired or invalid credentials - sign in again.';
   if (status === 403) return 'Access denied by the backend.';
   if (status === 404) return 'Endpoint not found - update your OmniTrader backend.';
+  if (status === 413) return sanitizeDetail(detail, 'Host snapshot is too large. Limit bars or capture fewer timeframes.');
   if (status === 422) return sanitizeDetail(detail, 'The backend rejected the request parameters.');
   if (status === 429) return 'Too many requests - wait a moment and try again.';
   if (status >= 500) return 'OmniTrader backend error (HTTP ' + status + ').';
@@ -195,10 +195,6 @@ function networkError(backendUrl) {
     'Cannot reach the OmniTrader backend at ' + backendUrl + '. Make sure it is running' +
     ' (and, for a non-local backend, allow access in the extension popup).'
   );
-}
-
-function clearAnalyzeCache() {
-  analyzeCache.clear();
 }
 
 async function handleLogin(message) {
@@ -238,76 +234,70 @@ async function handleLogin(message) {
   if (!token) return { ok: false, error: 'Backend returned no access token.' };
 
   await setAuth({ token, username });
-  clearAnalyzeCache();
   return { ok: true, authenticated: true, username };
 }
 
 async function handleLogout() {
   await setAuth(null);
-  clearAnalyzeCache();
   return { ok: true, authenticated: false, username: '' };
 }
 
-async function handleAnalyze(message) {
-  const rawSymbol = typeof message.symbol === 'string' ? message.symbol.trim() : '';
-  const settings = await getSettings();
-  if (!rawSymbol || rawSymbol.length > 40) {
-    return { ok: false, error: 'Enter a symbol to analyze.' };
+async function handleHostAnalyze(message) {
+  const snapshot = message && message.snapshot;
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return { ok: false, error: 'Host feed missing: no host chart snapshot was captured from this page.' };
   }
+  const settings = await getSettings();
   const interval = TIMEFRAMES.includes(message.interval) ? message.interval : settings.timeframe;
 
   const auth = await getAuth();
   if (!auth.token) return { ok: false, error: 'Not signed in.', needsLogin: true };
 
-  const cacheKey = settings.backendUrl + '|' + rawSymbol.toUpperCase() + '|' + interval;
-  const now = Date.now();
-  const cached = analyzeCache.get(cacheKey);
-  if (cached && now - cached.at < ANALYZE_CACHE_TTL_MS) {
-    return { ok: true, data: cached.data, cached: true };
-  }
-  if (inflight.has(cacheKey)) return inflight.get(cacheKey);
-
-  const task = (async () => {
-    const url =
-      settings.backendUrl +
-      '/api/analyzer/analyze?symbol=' +
-      encodeURIComponent(rawSymbol) +
-      '&interval=' +
-      encodeURIComponent(interval) +
-      '&news=true';
-    let res;
-    try {
-      res = await fetchJson(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json', Authorization: 'Bearer ' + auth.token },
-      });
-    } catch (_err) {
-      return { ok: false, error: networkError(settings.backendUrl) };
-    }
-    if (res.status === 401) {
-      await setAuth(null);
-      clearAnalyzeCache();
-      return { ok: false, error: 'Session expired - sign in again from the extension popup.', needsLogin: true };
-    }
-    if (!res.ok) {
-      return { ok: false, error: httpError(res.status, res.body, 'Analyzer request failed.') };
-    }
-    if (!res.body || typeof res.body !== 'object') {
-      return { ok: false, error: 'Backend returned an unexpected analyzer response.' };
-    }
-    analyzeCache.set(cacheKey, { at: Date.now(), data: res.body });
-    while (analyzeCache.size > MAX_ANALYZE_CACHE) {
-      analyzeCache.delete(analyzeCache.keys().next().value);
-    }
-    return { ok: true, data: res.body };
-  })();
-
-  inflight.set(cacheKey, task);
+  let bodyText;
   try {
-    return await task;
-  } finally {
-    inflight.delete(cacheKey);
+    bodyText = JSON.stringify({ snapshot, interval });
+  } catch (_err) {
+    return { ok: false, error: 'Host snapshot could not be serialized.' };
   }
+  if (!bodyText || bodyText.length > MAX_HOST_BODY_BYTES) {
+    return { ok: false, error: 'Host snapshot is too large. Limit bars or capture fewer timeframes.' };
+  }
+
+  let res;
+  try {
+    res = await fetchJson(
+      settings.backendUrl + '/api/analyzer/host-analyze',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: 'Bearer ' + auth.token,
+        },
+        body: bodyText,
+      },
+      REQUEST_TIMEOUT_MS
+    );
+  } catch (_err) {
+    return { ok: false, error: networkError(settings.backendUrl) };
+  }
+  if (res.status === 401) {
+    await setAuth(null);
+    return { ok: false, error: 'Session expired - sign in again from the extension popup.', needsLogin: true };
+  }
+  if (!res.ok) {
+    return { ok: false, error: httpError(res.status, res.body, 'Host analysis request failed.') };
+  }
+  const data = res.body;
+  // Never display or fall back to anything that was not produced strictly
+  // from the host-page snapshot we sent.
+  if (
+    !data || typeof data !== 'object' || Array.isArray(data) ||
+    data.feed_source !== 'host_page' || data.backend_market_data_used !== false
+  ) {
+    return { ok: false, error: 'Backend response was not produced from host-page data; refusing to use it.' };
+  }
+  return { ok: true, data };
 }
 
 async function handleTestConnection() {
@@ -393,7 +383,6 @@ async function routeMessage(message) {
     case 'ot:saveSettings': {
       try {
         const settings = await saveSettings(message.settings);
-        clearAnalyzeCache();
         return { ok: true, settings };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Could not save settings.' };
@@ -403,8 +392,8 @@ async function routeMessage(message) {
       return handleLogin(message);
     case 'ot:logout':
       return handleLogout();
-    case 'ot:analyze':
-      return handleAnalyze(message);
+    case 'ot:hostAnalyze':
+      return handleHostAnalyze(message);
     case 'ot:testConnection':
       return handleTestConnection();
     case 'ot:openPopup':

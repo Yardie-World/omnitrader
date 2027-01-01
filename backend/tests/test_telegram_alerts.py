@@ -613,6 +613,8 @@ async def test_live_price_prefers_fresh_stream_tick_without_vendor_call(monkeypa
 
     monkeypatch.setattr(live_feed, "get_tick", lambda symbol: ticks.get(symbol))
     monkeypatch.setattr(live_feed, "_ticks", ticks)
+    # Deterministic market session (independent of the wall-clock date).
+    monkeypatch.setattr(live_feed, "tick_market_open", lambda info, now_ts=None: True)
 
     async def must_not_call(self, symbol):
         raise AssertionError("legacy quote service must not be called when a fresh tick exists")

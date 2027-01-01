@@ -368,7 +368,7 @@
 
       if (model.loading && !data) {
         const loading = F.el('div', 'loading');
-        loading.append(F.el('span', 'spin', '◌'), F.el('span', '', 'Loading live data + multi-timeframe analysis…'));
+        loading.append(F.el('span', 'spin', '◌'), F.el('span', '', 'Reading host page feed + multi-timeframe analysis…'));
         body.append(loading);
         body.append(F.el('div', 'skeleton'));
         body.append(F.el('div', 'skeleton'));
@@ -380,7 +380,7 @@
         if (!model.error && !model.needsLogin) {
           body.append(F.el('div', 'empty',
             'No symbol detected on this page yet. Type one above (e.g. XAUUSD, EURUSD, BTC/USDT) and press Enter — ' +
-            'or open a chart on TradingView, HFM, Exness or MT5 WebTrader.'));
+            'or open a chart on TradingView, HFM, Exness, MT5 WebTrader or HeatCharting.'));
         }
         return;
       }
@@ -410,7 +410,8 @@
       nameLine.style.marginBottom = '2px';
       headSec.append(nameLine);
 
-      // --- Hero: independent live price ---
+      // --- Hero: price captured from the host chart page's own feed ---
+      const hostMode = data.feed_source === 'host_page' || live.feed_origin === 'host_chart_page';
       const hero = F.el('div', 'hero');
       const pcol = F.el('div', 'price-col');
       const priceLine = F.el('div', 'price');
@@ -426,18 +427,31 @@
         meta1.append(F.el('span', 'chg ' + cls,
           F.fmtSigned(change === null ? 0 : change, precision) + ' (' + F.fmtPct(changePct === null ? 0 : changePct) + ')'));
       }
-      const stCls = F.statusClass(live.status);
+      const stCls = F.statusClass(live.unverified ? 'unknown' : live.status);
       const stPill = F.el('span', 'live-pill ' + stCls);
       const dot = F.el('span', 'dot' + (stCls === 'live' ? ' pulse' : ''));
-      stPill.append(dot, document.createTextNode(' ' + (live.market_closed ? 'closed' : String(live.status || 'unknown'))));
+      const stTxt = live.unverified ? 'unverified' : (live.market_closed ? 'closed' : String(live.status || 'unknown'));
+      stPill.append(dot, document.createTextNode(' ' + stTxt));
+      if (live.unverified) stPill.title = 'Price read from displayed page text (DOM/title); freshness cannot be verified from an update stream.';
       meta1.append(stPill);
       pcol.append(meta1);
 
       const meta2 = F.el('div', 'price-meta');
-      const srcTxt = F.sourceLabel(live.source || live.quote_source);
+      const srcTxt = hostMode ? 'Host chart page' : F.sourceLabel(live.source || live.quote_source);
+      const hostSrcTxt = hostMode && typeof live.host_source === 'string' ? live.host_source.trim() : '';
       const ageTxt = typeof live.tick_age_seconds === 'number' ? 'tick ' + F.fmtAge(live.tick_age_seconds) : 'tick age n/a';
-      meta2.append(F.el('span', '', 'Feed: ' + srcTxt + ' · ' + ageTxt));
+      meta2.append(F.el('span', '', 'Feed: ' + srcTxt + (hostSrcTxt ? ' · ' + hostSrcTxt : '') + ' · ' + ageTxt));
       pcol.append(meta2);
+      if (hostMode) {
+        const prov = F.el('div', 'page-delta');
+        prov.textContent = 'Host chart page feed only · OmniTrader market feed not used';
+        pcol.append(prov);
+      }
+      if (hostMode && live.price_from === 'host_bars_last_close') {
+        const barLine = F.el('div', 'page-delta');
+        barLine.textContent = 'No host quote captured · price is the last close of the host bars';
+        pcol.append(barLine);
+      }
 
       if (typeof live.bid === 'number' && typeof live.ask === 'number') {
         const bbo = F.el('div', 'price-meta');
@@ -445,18 +459,20 @@
         pcol.append(bbo);
       }
 
-      // Host page price comparison (best effort; never used in analysis)
+      // Approximate page text vs the captured feed (display only; never used
+      // in analysis). Skipped when the feed price itself came from page text.
       const pagePrice = model.detection && model.detection.pagePrice;
       if (
+        !live.unverified &&
         typeof pagePrice === 'number' && Number.isFinite(pagePrice) && pagePrice > 0 &&
         typeof live.price === 'number' && live.price > 0 &&
         Math.abs(pagePrice - live.price) / live.price < 0.25
       ) {
         const diff = live.price - pagePrice;
         const deltaLine = F.el('div', 'page-delta');
-        deltaLine.title = 'Approximate price text read from the host page (best effort, display only). The analysis itself never uses the page feed.';
-        deltaLine.append(document.createTextNode('Host page ~' + F.fmtPrice(pagePrice, precision) + ' · '));
-        deltaLine.append(F.el('b', '', (diff >= 0 ? '+' : '') + F.fmtPrice(diff, precision) + ' vs OmniTrader'));
+        deltaLine.title = 'Approximate price text read from the host page (best effort, display only), compared with the captured host feed price. The analysis uses the captured feed only.';
+        deltaLine.append(document.createTextNode('Page text ~' + F.fmtPrice(pagePrice, precision) + ' · '));
+        deltaLine.append(F.el('b', '', (diff >= 0 ? '+' : '') + F.fmtPrice(diff, precision) + ' vs captured feed'));
         pcol.append(deltaLine);
       }
       hero.append(pcol);
@@ -504,11 +520,18 @@
           if (hc.passed) note = 'HC ✓';
           else note = F.fmtSigned(Number(frame.score) || 0, 2);
         } else {
-          note = 'no data';
+          note = frame.error === 'not_provided_by_host' ? 'not on page' : 'no host data';
         }
         const noteEl = F.el('span', 'tfnote', note);
         if (hc.passed) noteEl.style.color = '#f5c451';
-        if (frame.available) cell.title = iv + ': ' + act + ' · score ' + F.fmtSigned(Number(frame.score) || 0, 2) + ' · confidence ' + Math.round((Number(frame.confidence) || 0) * 100) + '%';
+        if (frame.available) {
+          const originTxt = frame.origin === 'host_derived' && frame.derived_from
+            ? ' · derived from host ' + frame.derived_from
+            : ' · host page';
+          cell.title = iv + ': ' + act + ' · score ' + F.fmtSigned(Number(frame.score) || 0, 2) + ' · confidence ' + Math.round((Number(frame.confidence) || 0) * 100) + '%' + originTxt;
+        } else {
+          cell.title = iv + ': ' + (frame.note || (frame.error === 'not_provided_by_host' ? 'Not provided by the host chart page.' : 'No host chart bars for this timeframe.'));
+        }
         cell.append(noteEl);
         tfGrid.append(cell);
       }

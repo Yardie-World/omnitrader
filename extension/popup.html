@@ -96,8 +96,8 @@
 
     <section class="card about">
       <h2>How it works &amp; safety</h2>
-      <p>The overlay reads the symbol shown on the host page, then asks <strong>your own OmniTrader backend</strong> for an independent real-time quote and multi-timeframe read. The analysis never uses the host page's chart feed, so a lagging broker chart cannot freeze its price or signals.</p>
-      <p class="warn">Paper-only educational analysis. Not investment advice, no profit promises, and no orders can be placed — the extension only calls read-only analyzer endpoints (login, health, status, analyze).</p>
+      <p>The overlay captures the quote and chart bars that the host chart page itself loads (WebSocket/fetch/XHR, plus a DOM price fallback), then asks <strong>your own OmniTrader backend</strong> to analyze that host-page snapshot for the symbol on screen. It never swaps in OmniTrader's own market feed: if the host page exposes no usable feed for that symbol, the panel says so.</p>
+      <p class="warn">Paper-only educational analysis. Not investment advice, no profit promises, and no orders can be placed — the extension only calls read-only analyzer endpoints (login, health, status and host-analyze).</p>
       <p class="fine">Privacy: credentials are only entered here in the popup; the bearer token is kept in <code>chrome.storage.session</code> (in-memory for this browser session) and attached to requests only by the background worker. No analytics, no third-party servers.</p>
     </section>
   </main>

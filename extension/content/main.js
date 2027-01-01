@@ -4,9 +4,13 @@
  * OmniTrader Floating AI Analyzer - content-script controller.
  *
  * Owns per-page state: detection, manual symbol, focus timeframe, refresh
- * loop and panel lifecycle. All backend access is delegated to the background
- * service worker (which holds the auth token); this script only ever sees
- * analyzer results. Display-only: it cannot place orders or touch accounts.
+ * loop and panel lifecycle. For each analysis it asks the MAIN-world host
+ * bridge (content/hostbridge.js) for a snapshot of the chart page's OWN live
+ * feed, keeps only the data for the symbol on screen, and sends that snapshot
+ * to the background worker (which holds the auth token) for host-feed-only
+ * analysis. There is no fallback to OmniTrader's own backend feed: if the page
+ * exposes no usable host data the panel reports that explicitly.
+ * Display-only: it cannot place orders or touch accounts.
  */
 (() => {
   if (window.top !== window.self) return;
@@ -212,6 +216,298 @@
     if (panel) panel.setFooterText(footerText());
   }
 
+  /* ----------------------------- host page feed ----------------------------- */
+  const HOST_BRIDGE_TIMEOUT_MS = 1500;
+  const HOST_ADAPTERS = ['tradingview', 'hfm', 'exness', 'mt5', 'omnitrader', 'heatcharting', 'generic'];
+  const HOST_TFS = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
+  const MAX_HOST_BARS_PER_TF = 600;
+  const MAX_HOST_SNAPSHOT_BYTES = 1200000;
+  const MIN_HOST_TS = 946684800; // 2000-01-01T00:00:00Z
+  const MISSING_FEED_PREFIX = 'Host feed missing for ';
+
+  function hostFinite(value) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+
+  function hostPositive(value) {
+    const n = hostFinite(value);
+    return n !== null && n > 0 ? n : null;
+  }
+
+  function hostText(value, max) {
+    if (typeof value !== 'string') return '';
+    const clean = value.replace(/[<>]/g, '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+    return clean.slice(0, max || 80);
+  }
+
+  function hostNormSymbol(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return '';
+    try {
+      return OT.detect.normalizeSymbol(raw) || '';
+    } catch (_err) {
+      return '';
+    }
+  }
+
+  function hostCleanUrl(raw) {
+    const text = hostText(raw, 360);
+    if (!text) return '';
+    try {
+      const u = new URL(text);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      return (u.origin + u.pathname).slice(0, 300);
+    } catch (_err) {
+      return text.split('?')[0].split('#')[0].slice(0, 300);
+    }
+  }
+
+  /** Ask the MAIN-world bridge for the page's captured feed snapshot. */
+  function requestHostBridgeSnapshot() {
+    return new Promise((resolve) => {
+      if (typeof window === 'undefined' || typeof window.postMessage !== 'function') {
+        resolve(null);
+        return;
+      }
+      const requestId = 'ot-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+      let settled = false;
+      let timer = null;
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        try {
+          window.removeEventListener('message', onMessage);
+        } catch (_err) {
+          /* ignore */
+        }
+        resolve(payload && typeof payload === 'object' ? payload : null);
+      };
+      const onMessage = (event) => {
+        try {
+          if (!event || (event.source && event.source !== window)) return;
+          const data = event.data;
+          if (!data || typeof data !== 'object') return;
+          if (data.__otHostBridge !== 'response' || data.requestId !== requestId) return;
+          finish(data.ok === true ? data.payload : null);
+        } catch (_err) {
+          /* ignore malformed window messages */
+        }
+      };
+      window.addEventListener('message', onMessage);
+      timer = setTimeout(() => finish(null), HOST_BRIDGE_TIMEOUT_MS);
+      try {
+        window.postMessage({ __otHostBridge: 'request', op: 'snapshot', requestId }, '*');
+      } catch (_err) {
+        finish(null);
+      }
+    });
+  }
+
+  /** Keep only well-formed, strictly-increasing OHLCV rows the backend accepts. */
+  function sanitizeHostBars(rawBars) {
+    if (!Array.isArray(rawBars)) return [];
+    const maxTs = Math.floor(Date.now() / 1000) + 300;
+    const byTs = new Map();
+    const rows = rawBars.length > 4000 ? rawBars.slice(-4000) : rawBars;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row) || row.length < 5) continue;
+      const tsRaw = hostFinite(row[0]);
+      const o = hostPositive(row[1]);
+      const h = hostPositive(row[2]);
+      const l = hostPositive(row[3]);
+      const c = hostPositive(row[4]);
+      if (tsRaw === null || o === null || h === null || l === null || c === null) continue;
+      const ts = Math.floor(tsRaw);
+      if (ts < MIN_HOST_TS || ts > maxTs) continue;
+      const tol = Math.max(1e-9, Math.abs(c) * 1e-9);
+      if (h + tol < Math.max(o, c, l) || l - tol > Math.min(o, c, h)) continue;
+      let v = hostFinite(row[5]);
+      if (v === null || v < 0 || v > 1e15) v = 0;
+      byTs.set(ts, [ts, o, h, l, c, v]);
+    }
+    const keys = Array.from(byTs.keys()).sort((a, b) => a - b);
+    return keys.slice(-MAX_HOST_BARS_PER_TF).map((ts) => byTs.get(ts));
+  }
+
+  function pickHostQuote(rawQuote) {
+    if (!rawQuote || typeof rawQuote !== 'object' || Array.isArray(rawQuote)) return null;
+    const out = {};
+    const price = hostPositive(rawQuote.price);
+    if (price !== null) out.price = price;
+    const bid = hostPositive(rawQuote.bid);
+    const ask = hostPositive(rawQuote.ask);
+    if (bid !== null && ask !== null && ask >= bid) {
+      out.bid = bid;
+      out.ask = ask;
+    }
+    const positiveKeys = ['open', 'high', 'low', 'prev_close'];
+    for (let i = 0; i < positiveKeys.length; i++) {
+      const n = hostPositive(rawQuote[positiveKeys[i]]);
+      if (n !== null) out[positiveKeys[i]] = n;
+    }
+    const signedKeys = ['change', 'change_pct'];
+    for (let i = 0; i < signedKeys.length; i++) {
+      const n = hostFinite(rawQuote[signedKeys[i]]);
+      if (n !== null) out[signedKeys[i]] = n;
+    }
+    const volume = hostFinite(rawQuote.volume);
+    if (volume !== null && volume >= 0) out.volume = volume;
+    const ts = hostFinite(rawQuote.ts);
+    if (ts !== null && ts > 0) out.ts = Math.floor(ts);
+    const updatedAt = hostFinite(rawQuote.updated_at);
+    if (updatedAt !== null && updatedAt > 0) out.updated_at = Math.floor(updatedAt);
+    out.via = hostText(rawQuote.via, 16).toLowerCase() || 'unknown';
+    out.source_text = hostText(rawQuote.source_text, 80) || 'Host chart page feed';
+    if (out.price === undefined && (out.bid === undefined || out.ask === undefined)) return null;
+    return out;
+  }
+
+  /** Build a validated host-chart snapshot for the current symbol, or an error. */
+  function buildHostSnapshot(bridge, symbol) {
+    const src = bridge && typeof bridge === 'object' && !Array.isArray(bridge) ? bridge : {};
+    const chartRaw = hostText(src.chart && src.chart.symbol, 48);
+    const chartNorm = hostNormSymbol(chartRaw);
+    if (chartNorm && chartNorm !== symbol) {
+      return {
+        snapshot: null,
+        error: MISSING_FEED_PREFIX + symbol + ': the host page chart is showing ' + chartNorm + ', not ' + symbol + '.',
+      };
+    }
+    const autoMode = !state.manualSymbol && state.settings.autoDetect !== false;
+    const quotes = Array.isArray(src.quotes) ? src.quotes : [];
+    const allSeries = Array.isArray(src.series) ? src.series : [];
+    const labelledQuotes = quotes.filter((q) => q && typeof q === 'object' && hostNormSymbol(q.symbol) === symbol);
+    const labelledSeries = allSeries.filter((s) => s && typeof s === 'object' && hostNormSymbol(s.symbol) === symbol);
+    // Unlabelled (symbol-less) captures are only trusted in auto mode when the
+    // bridge has no chart symbol and nothing symbol-tagged matched.
+    const allowUnlabelled = autoMode && !chartRaw && !labelledQuotes.length && !labelledSeries.length;
+    const quotePool = labelledQuotes.slice();
+    const seriesPool = labelledSeries.slice();
+    if (allowUnlabelled) {
+      for (let i = 0; i < quotes.length; i++) {
+        const q = quotes[i];
+        if (q && typeof q === 'object' && hostText(q.symbol, 48) === '') quotePool.push(q);
+      }
+      for (let i = 0; i < allSeries.length; i++) {
+        const s = allSeries[i];
+        if (s && typeof s === 'object' && hostText(s.symbol, 48) === '') seriesPool.push(s);
+      }
+    }
+
+    quotePool.sort((a, b) => {
+      const aChart = chartRaw && hostText(a.symbol, 48) === chartRaw ? 1 : 0;
+      const bChart = chartRaw && hostText(b.symbol, 48) === chartRaw ? 1 : 0;
+      if (aChart !== bChart) return bChart - aChart;
+      const aLab = hostText(a.symbol, 48) ? 1 : 0;
+      const bLab = hostText(b.symbol, 48) ? 1 : 0;
+      if (aLab !== bLab) return bLab - aLab;
+      const ap = hostFinite(a.priority) || 0;
+      const bp = hostFinite(b.priority) || 0;
+      if (ap !== bp) return bp - ap;
+      return (hostFinite(b.updated_at) || 0) - (hostFinite(a.updated_at) || 0);
+    });
+    let quote = null;
+    for (let i = 0; i < quotePool.length && !quote; i++) quote = pickHostQuote(quotePool[i]);
+
+    const grouped = {};
+    let displayRaw = chartRaw;
+    for (let i = 0; i < seriesPool.length; i++) {
+      const s = seriesPool[i];
+      const tf = hostText(s.tf, 8);
+      if (HOST_TFS.indexOf(tf) === -1) continue;
+      const rows = sanitizeHostBars(s.bars);
+      if (!rows.length) continue;
+      const rawSym = hostText(s.symbol, 48);
+      if (!displayRaw && rawSym) displayRaw = rawSym;
+      if (!grouped[tf]) grouped[tf] = [];
+      grouped[tf].push({
+        rows,
+        via: hostText(s.via, 16).toLowerCase() || 'unknown',
+        source_text: hostText(s.source_text, 80) || 'Host chart page feed',
+        updated_at: Math.floor(hostFinite(s.updated_at) || 0),
+        chartMatch: chartRaw && rawSym === chartRaw ? 1 : 0,
+      });
+    }
+
+    const timeframes = {};
+    const tfNames = Object.keys(grouped);
+    for (let i = 0; i < tfNames.length; i++) {
+      const tf = tfNames[i];
+      const entries = grouped[tf].slice().sort((a, b) =>
+        (b.chartMatch - a.chartMatch) || (b.updated_at - a.updated_at) || (b.rows.length - a.rows.length));
+      const merged = new Map();
+      for (let e = 0; e < entries.length; e++) {
+        const rows = entries[e].rows;
+        for (let r = 0; r < rows.length; r++) {
+          if (!merged.has(rows[r][0])) merged.set(rows[r][0], rows[r]);
+        }
+      }
+      const keys = Array.from(merged.keys()).sort((a, b) => a - b).slice(-MAX_HOST_BARS_PER_TF);
+      if (!keys.length) continue;
+      const top = entries[0];
+      const entry = {
+        bars: keys.map((ts) => merged.get(ts)),
+        via: top.via,
+        source_text: top.source_text,
+      };
+      if (top.updated_at > 0) entry.updated_at = top.updated_at;
+      timeframes[tf] = entry;
+    }
+
+    // DOM/title price fallback: only when no bridge quote exists for the
+    // symbol on screen, and only when the detected page price belongs to the
+    // same symbol. It is marked via:"dom" (never treated as verified live).
+    if (!quote && pageMatchesSymbol()) {
+      const domPrice = hostPositive(state.detection && state.detection.pagePrice);
+      if (domPrice !== null) {
+        quote = { price: domPrice, via: 'dom', source_text: 'DOM displayed text' };
+      }
+    }
+
+    if (!quote && !Object.keys(timeframes).length) {
+      return {
+        snapshot: null,
+        error: MISSING_FEED_PREFIX + symbol + ': no live quote or chart bars were captured from the host page. ' +
+          'OmniTrader\'s own market feed is not used.',
+      };
+    }
+
+    const adapterRaw = hostText(src.adapter, 24).toLowerCase();
+    const adapter = HOST_ADAPTERS.indexOf(adapterRaw) !== -1 ? adapterRaw : 'generic';
+    const loc = typeof location !== 'undefined' ? location : { hostname: '', origin: '', pathname: '' };
+    const pageHost = hostText(src.page_host, 80) || hostText(loc.hostname || '', 80);
+    const pageUrl = hostCleanUrl(src.page_url) || hostCleanUrl((loc.origin || '') + (loc.pathname || ''));
+    const snapshot = {
+      version: 1,
+      captured_at: Date.now(),
+      adapter,
+      page_host: pageHost,
+      page_url: pageUrl,
+      symbol,
+      display_symbol: displayRaw || symbol,
+      quote: quote || null,
+      timeframes,
+    };
+
+    // Stay well under the backend's 1.5 MB snapshot limit; trim bar history
+    // (newest bars kept) if a page ever exposes unusually large series.
+    if (Object.keys(timeframes).length && JSON.stringify(snapshot).length > MAX_HOST_SNAPSHOT_BYTES) {
+      let cap = Math.floor(MAX_HOST_BARS_PER_TF / 2);
+      while (cap >= 25) {
+        for (let i = 0; i < tfNames.length; i++) {
+          const tf = tfNames[i];
+          if (!snapshot.timeframes[tf]) continue;
+          const bars = snapshot.timeframes[tf].bars;
+          if (bars.length > cap) snapshot.timeframes[tf].bars = bars.slice(-cap);
+        }
+        if (JSON.stringify(snapshot).length <= MAX_HOST_SNAPSHOT_BYTES) break;
+        cap = Math.floor(cap / 2);
+      }
+    }
+    return { snapshot, error: '' };
+  }
+
   /* --------------------------------- analyze -------------------------------- */
   async function analyze(reason) {
     const symbol = currentSymbol();
@@ -237,26 +533,57 @@
     }
     render();
 
-    const resp = await sendToBackground({ type: 'ot:analyze', symbol, interval: focus });
+    const bridge = await requestHostBridgeSnapshot();
     if (seq !== requestSeq) return; // superseded
+    const built = buildHostSnapshot(bridge, symbol);
+    let resp = null;
+    if (built.snapshot) {
+      // Host-feed-only analysis: never falls back to OmniTrader's backend feed.
+      resp = await sendToBackground({ type: 'ot:hostAnalyze', snapshot: built.snapshot, interval: focus });
+      if (seq !== requestSeq) return; // superseded
+    }
     state.loading = false;
-    if (resp && resp.ok && resp.data) {
-      state.data = resp.data;
+    const data = resp && resp.ok && resp.data &&
+      resp.data.feed_source === 'host_page' && resp.data.backend_market_data_used === false
+      ? resp.data : null;
+    if (data) {
+      state.data = data;
       state.updatedAt = Date.now();
       state.needsLogin = false;
       state.authenticated = true;
       state.error = null;
       lastSuccessKey = key;
-    } else {
-      if (resp && resp.needsLogin) {
+    } else if (resp && resp.ok && resp.data) {
+      state.error = 'Host analysis response was not host-feed only; this data was refused.';
+      state.data = null;
+      lastSuccessKey = '';
+    } else if (!built.snapshot) {
+      if (!state.authenticated) {
         state.needsLogin = true;
-        state.authenticated = false;
-        state.data = null;
-        lastSuccessKey = '';
         state.error = null;
       } else {
-        state.error = (resp && resp.error) || 'Analyzer request failed.';
-        if (lastSuccessKey !== key) state.data = null;
+        state.error = built.error || (MISSING_FEED_PREFIX + symbol + ': no host-page feed was captured.');
+      }
+      state.data = null;
+      lastSuccessKey = '';
+    } else if (resp && resp.needsLogin) {
+      state.needsLogin = true;
+      state.authenticated = false;
+      state.data = null;
+      lastSuccessKey = '';
+      state.error = null;
+    } else {
+      const errText = (resp && resp.error) || 'Host analysis request failed.';
+      state.error = errText;
+      if (
+        errText.indexOf(MISSING_FEED_PREFIX) === 0 ||
+        errText.indexOf('Host snapshot') === 0 ||
+        errText.indexOf('Host analysis response') === 0
+      ) {
+        state.data = null;
+        lastSuccessKey = '';
+      } else if (lastSuccessKey !== key) {
+        state.data = null;
       }
     }
     state.countdown = state.settings.refreshSeconds;

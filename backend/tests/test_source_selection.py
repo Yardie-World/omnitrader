@@ -1,10 +1,16 @@
 """Tests for multi-source live ticks, source preference and delayed flags."""
 import asyncio
 import time
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from app.services import chart_data, live_feed
+
+# Fixed open-market instant (Wed 2027-01-06 10:00 ET) so spot-gold overlay
+# tests do not depend on the wall-clock date (weekends/FX holidays).
+OPEN_NOW = int(datetime(2027, 1, 6, 15, 0, tzinfo=timezone.utc).timestamp())
 
 
 @pytest.fixture(autouse=True)
@@ -65,8 +71,9 @@ def test_swissquote_tick_is_fastest_keyless_source_and_pins_cleanly():
     assert live_feed.get_tick_for_source("XAUUSD", "twelvedata")["price"] == 3500.0
 
 
-def test_swissquote_tick_overlays_chart_payload_and_quote_row():
-    now = int(time.time())
+def test_swissquote_tick_overlays_chart_payload_and_quote_row(monkeypatch):
+    now = OPEN_NOW
+    monkeypatch.setattr(live_feed, "time", SimpleNamespace(time=lambda: float(now)))
     bucket = (now // 60) * 60
     payload = {
         "symbol": "XAUUSD",
@@ -153,8 +160,9 @@ def test_fresh_tick_clears_delayed_and_stale_on_chart_payload():
     assert payload["delayed"] is True and payload["quote"]["price"] == 100.5
 
 
-def test_fresh_tick_clears_delayed_and_stale_on_quote_row():
-    now = int(time.time())
+def test_fresh_tick_clears_delayed_and_stale_on_quote_row(monkeypatch):
+    now = OPEN_NOW
+    monkeypatch.setattr(live_feed, "time", SimpleNamespace(time=lambda: float(now)))
     row = {
         "symbol": "XAUUSD", "price": 3500.0, "change": 1.0, "change_pct": 0.02,
         "prev_close": 3499.0, "source": "twelvedata", "live": True, "delayed": True,

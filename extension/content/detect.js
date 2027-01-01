@@ -341,6 +341,39 @@
       ]),
     },
     {
+      // HeatCharting requires a login, so its exact DOM/URL layout is
+      // best-effort: URL/query symbol first, then a visible symbol label and
+      // displayed price. The host feed bridge supplies the real bars/quotes.
+      id: 'heatcharting',
+      label: 'HeatCharting',
+      match: (host) => hostMatches(host, ['heatcharting.com']),
+      symbol: () => {
+        for (const key of ['symbol', 'instrument', 'ticker', 'pair', 'market']) {
+          const q = safeQueryParam(key);
+          if (q) {
+            const sym = normalizeSymbol(q);
+            if (sym) return sym;
+          }
+        }
+        const m = (window.location.pathname || '').match(/\/(?:chart|symbol|instrument|market)\/([A-Za-z0-9._\/-]{2,24})/i);
+        return m ? normalizeSymbol(decodeURIComponent(m[1])) : null;
+      },
+      domSymbol: () => firstText([
+        '[data-testid*="symbol"]',
+        '[class*="symbol-name"]',
+        '[class*="symbolName"]',
+        '[class*="instrument-name"]',
+        '[class*="ticker"]',
+      ]),
+      price: () => firstPrice([
+        '[data-testid*="price"]',
+        '[class*="last-price"]',
+        '[class*="current-price"]',
+        '[class*="price-value"]',
+        'header [class*="price"]',
+      ]),
+    },
+    {
       id: 'omnitrader',
       label: 'OmniTrader',
       match: (host, path) => {
