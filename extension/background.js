@@ -75,6 +75,13 @@ function liveEpoch(value) {
   return Math.floor(n);
 }
 
+function liveNormSymbol(value) {
+  let s = String(value == null ? '' : value).trim().toUpperCase();
+  if (!s) return '';
+  if (s.indexOf(':') !== -1) s = s.slice(s.lastIndexOf(':') + 1);
+  return s.replace(/[^A-Z0-9]/g, '');
+}
+
 function sanitizeLiveQuote(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   let bid = livePos(raw.bid);
@@ -118,10 +125,15 @@ function sanitizeLiveBarRow(row) {
   return [Math.floor(ts), o, h, l, c, v === null ? 0 : v];
 }
 
-function handleLiveBatch(tabId, batch) {
+function handleLiveBatch(tabId, batch, fromDom) {
   if (!batch || typeof batch !== 'object' || Array.isArray(batch)) return;
   const now = Date.now();
   let src = liveSources.get(tabId);
+  // When the host bridge is streaming real traffic, the DOM price fallback is
+  // silent (avoids duplicate/noisier ticks). When the bridge is quiet (e.g.
+  // an unsupported stream or no bridge hooks on the stream), DOM ticks keep
+  // the mirror alive honestly labelled via "dom".
+  if (fromDom && src && src.lastBridgeAt && now - src.lastBridgeAt < 3000) return;
   const meta = {
     adapter: liveText(batch.adapter, 24).toLowerCase(),
     adapter_label: liveText(batch.adapter_label, 40),
@@ -148,10 +160,17 @@ function handleLiveBatch(tabId, batch) {
       bars: {},
       bar_events: [],
       events: 0,
+      lastBridgeAt: 0,
+      hasDomSource: false,
+      lastQuoteSig: '',
+      lastQuoteSigAt: 0,
+      lastBarSig: Object.create(null),
     };
     liveSources.set(tabId, src);
   }
-  let changed = false;
+  if (fromDom) src.hasDomSource = true;
+  else src.lastBridgeAt = now;
+  let changed = Boolean(fromDom && !src.hasDomSource);
   if (meta.adapter) {
     const adapter = meta.adapter;
     if (adapter && adapter !== src.adapter) {
@@ -164,7 +183,12 @@ function handleLiveBatch(tabId, batch) {
     changed = true;
   }
   for (const key of ['page_host', 'page_url', 'page_title', 'chart_symbol', 'chart_tf']) {
-    if (meta[key] && meta[key] !== src[key]) {
+    if (!meta[key]) continue;
+    if (key === 'chart_symbol' && src.chart_symbol) {
+      // Keep the existing display spelling when it is the same instrument.
+      if (liveNormSymbol(src.chart_symbol) === liveNormSymbol(meta[key])) continue;
+    }
+    if (meta[key] !== src[key]) {
       src[key] = meta[key];
       changed = true;
     }
@@ -176,14 +200,17 @@ function handleLiveBatch(tabId, batch) {
     if (ev.kind === 'quote') {
       const sym = liveText(ev.symbol, 48);
       if (!sym) continue;
-      if (src.chart_symbol && sym !== src.chart_symbol) continue;
+      if (src.chart_symbol && liveNormSymbol(sym) !== liveNormSymbol(src.chart_symbol)) continue;
       if (!src.chart_symbol) {
         src.chart_symbol = sym;
         changed = true;
       }
       const q = sanitizeLiveQuote(ev.quote);
       if (!q) continue;
-      const price = q.price != null ? q.price : null;
+      const sig = [sym, q.price, q.bid, q.ask, q.open, q.high, q.low, q.prev_close, q.change, q.change_pct, q.volume, q.ts, q.updated_at, q.via].join('|');
+      if (sig === src.lastQuoteSig && now - src.lastQuoteSigAt < 1500) continue;
+      src.lastQuoteSig = sig;
+      src.lastQuoteSigAt = now;
       const received_at = now;
       src.quote = Object.assign({}, q, { received_at: received_at });
       src.ticks.push(Object.assign({}, q, { symbol: sym, received_at: received_at }));
@@ -194,7 +221,7 @@ function handleLiveBatch(tabId, batch) {
       const sym = liveText(ev.symbol, 48);
       const tf = liveText(ev.tf, 8);
       if (!sym || LIVE_TFS.indexOf(tf) === -1) continue;
-      if (src.chart_symbol && sym !== src.chart_symbol) continue;
+      if (src.chart_symbol && liveNormSymbol(sym) !== liveNormSymbol(src.chart_symbol)) continue;
       if (!src.chart_symbol) {
         src.chart_symbol = sym;
         changed = true;
@@ -225,6 +252,10 @@ function handleLiveBatch(tabId, batch) {
         };
       }
       if (latest) {
+        const bsig = [sym, tf, latest.ts, latest.open, latest.high, latest.low, latest.close, latest.volume, via].join('|');
+        const prevSig = src.lastBarSig[tf];
+        if (prevSig && bsig === prevSig.sig && now - prevSig.at < 1500) continue;
+        src.lastBarSig[tf] = { sig: bsig, at: now };
         src.bars[tf] = latest;
         src.bar_events.push(latest);
         if (src.bar_events.length > MAX_LIVE_BAR_EVENTS) {
@@ -254,7 +285,7 @@ function serializeLiveSource(src) {
     tab_id: src.tab_id,
     first_at: src.first_at,
     updated_at: src.updated_at,
-    connected: sourcePorts.has(src.tab_id),
+    connected: sourcePorts.has(src.tab_id) || Boolean(src.hasDomSource),
     adapter: src.adapter,
     adapter_label: src.adapter_label,
     page_host: src.page_host,
@@ -632,6 +663,46 @@ async function handleTestConnection() {
   };
 }
 
+async function handleMirrorDomTick(message, sender) {
+  const tab = sender && sender.tab;
+  const tabId = tab && typeof tab.id === 'number' ? tab.id : null;
+  if (tabId === null) return { ok: false, error: 'No tab.' };
+  const tick = message && message.tick;
+  if (!tick || typeof tick !== 'object' || Array.isArray(tick)) return { ok: false, error: 'No tick.' };
+  const sym = liveText(tick.symbol, 48);
+  const price = livePos(tick.price);
+  if (!sym || price === null) return { ok: false, error: 'Invalid tick.' };
+  const ts = liveEpoch(tick.ts) || Math.floor(Date.now() / 1000);
+  handleLiveBatch(
+    tabId,
+    {
+      ts: Date.now(),
+      adapter: liveText(tick.adapter, 24),
+      adapter_label: liveText(tick.adapter_label, 40),
+      page_host: liveText(tick.page_host, 80),
+      page_url: liveText(tick.page_url, 300),
+      page_title: liveText(tick.page_title, 120),
+      chart_symbol: sym,
+      chart_tf: liveText(tick.chart_tf, 8),
+      events: [
+        {
+          kind: 'quote',
+          symbol: sym,
+          quote: {
+            price: price,
+            ts: ts,
+            updated_at: ts,
+            via: 'dom',
+            source_text: 'DOM displayed text',
+          },
+        },
+      ],
+    },
+    true
+  );
+  return { ok: true };
+}
+
 async function handleOpenPopup() {
   try {
     if (chrome.action && typeof chrome.action.openPopup === 'function') {
@@ -644,7 +715,7 @@ async function handleOpenPopup() {
   return { ok: false };
 }
 
-async function routeMessage(message) {
+async function routeMessage(message, sender) {
   switch (message.type) {
     case 'ot:getState': {
       const settings = await getSettings();
@@ -671,6 +742,8 @@ async function routeMessage(message) {
       return handleLogout();
     case 'ot:hostAnalyze':
       return handleHostAnalyze(message);
+    case 'ot:mirrorDomTick':
+      return handleMirrorDomTick(message, sender);
     case 'ot:testConnection':
       return handleTestConnection();
     case 'ot:openPopup':
@@ -686,7 +759,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message.type.startsWith('ot:')) return false;
   (async () => {
     try {
-      return await routeMessage(message);
+      return await routeMessage(message, sender);
     } catch (_err) {
       return { ok: false, error: 'Unexpected extension error. Reload the extension and try again.' };
     }
@@ -757,6 +830,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   if (liveSources.delete(tabId)) changed = true;
   if (sourcePorts.delete(tabId)) changed = true;
   if (changed) broadcastLiveStream(true);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo && changeInfo.status === 'loading' && liveSources.delete(tabId)) {
+    broadcastLiveStream(true);
+  }
 });
 
 chrome.runtime.onInstalled.addListener(() => {

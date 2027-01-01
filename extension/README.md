@@ -85,7 +85,7 @@ time you save/test/sign in. Click **Allow** in the browser prompt.
 | Panel does not appear on a trading site | Reload the tab after installing; or use the popup's **Show panel** button; or enable "Show on all websites". |
 | Symbol not detected | Type it in the panel's symbol box and press Enter (e.g. `XAUUSD`, `EURUSD`, `BTC/USDT`). Click **AUTO** to return to page detection. |
 | Panel hidden | Click the extension icon → **Show panel** (the ✕ button hides it until reload). |
-| Panel vanished / popup says “This page does not allow extensions” after reloading the extension | Chrome orphaned the content script in the already-open tab (`Receiving end does not exist`). Click the extension icon: the popup now re-attaches automatically via `activeTab` + `scripting` and restores the panel. If it still fails, reload the tab (F5). Genuinely restricted pages (`chrome://`, web stores) cannot be scripted. |
+| Panel vanished / popup says “This page does not allow extensions” after reloading the extension | Chrome orphaned the content script in the already-open tab (`Receiving end does not exist`). Click the extension icon: the popup re-attaches automatically via `activeTab` + `scripting` and restores the panel. If the tab still has an older MAIN-world bridge build without live-mirror support, the popup reloads the tab once to install the current bridge at document_start (so the live mirror receives the host stream). Genuinely restricted pages (`chrome://`, web stores) cannot be scripted. |
 
 ## How it works
 
@@ -159,7 +159,16 @@ is currently seeing on the host chart page:
   updates arrive (WebSocket quotes/bars, fetch/XHR updates):
   `{__otHostBridge: "live", adapter, page_host, page_url, chart_symbol,
   chart_tf, events: [{kind: "quote", ...} | {kind: "bars", ...}]}`. Watchlist
-  and other non-chart symbols are excluded.
+  and other non-chart symbols are excluded. Unlabelled host payloads (e.g.
+  HeatCharting APIs that omit the symbol) are attributed to the chart/page-URL
+  symbol (`/chart/CF:XAUUSD` → `XAUUSD`); the HeatCharting adapter also
+  normalizes that exchange-prefixed URL correctly.
+- If the host page streams over a transport the bridge cannot read (binary
+  frames, worker sockets, custom formats), the controller's live DOM price
+  sampler forwards visible price changes as honest `via: "dom"` ticks
+  (`DOM displayed text`) so the mirror still shows the page's live price/tape;
+  the background drops those fallback ticks whenever real bridge events are
+  flowing.
 - `content/mirror.js` forwards those batches from the chart tab to the
   background stream hub (`ot-mirror-source` port) and relays the hub's live
   stream to the app tab (`ot-mirror-viewer` port).

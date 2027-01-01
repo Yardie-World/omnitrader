@@ -182,6 +182,27 @@ def test_host_bridge_and_controller_use_host_feed_only():
     assert "__otHostBridge: 'live'" in bridge
     assert "emitLiveQuote" in bridge and "emitLiveBars" in bridge
     assert "create_study" in bridge and "tvRegisterSeries" in bridge
+    assert "__otHostFeedBridgeLive" in bridge
+    # Unlabelled host payloads (HeatCharting-style) get the page-URL symbol
+    # fallback so they are attributed and streamed to the mirror live.
+    assert "pageFallbackSymbol" in bridge
+    # HeatCharting chart URLs are /chart/CF:XAUUSD (exchange prefix + colon);
+    # the adapter must capture the colon and normalize to XAUUSD, not "CF".
+    detect = (EXT / "content" / "detect.js").read_text(encoding="utf-8")
+    heat = detect[detect.index("id: 'heatcharting'"):detect.index("id: 'omnitrader'")]
+    assert "A-Za-z0-9._:\\/%\\-" in heat or "A-Za-z0-9._:" in heat
+    # Live DOM price fallback for host streams the bridge cannot read (strictly
+    # live page-price changes, ignored by background while real bridge events flow).
+    main = (EXT / "content" / "main.js").read_text(encoding="utf-8")
+    assert "publishDomLive" in main and "type: 'ot:mirrorDomTick'" in main
+    assert "domLiveTimer = setInterval(publishDomLive" in main
+    bg = (EXT / "background.js").read_text(encoding="utf-8")
+    assert "handleMirrorDomTick" in bg and "case 'ot:mirrorDomTick':" in bg
+    assert "liveNormSymbol" in bg and "hasDomSource" in bg
+    # HeatCharting /chart/CF:XAUUSD path detection + recovery auto-reload.
+    popup = (EXT / "popup.js").read_text(encoding="utf-8")
+    assert "probeHostBridge" in popup and "chrome.tabs.reload" in popup
+    assert "bridge.v1 && !bridge.live" in popup
 
     # Panel wording: host feed source + provenance, derived/missing labels.
     assert "Host chart page feed only" in panel
@@ -270,6 +291,9 @@ def test_popup_recovers_orphaned_content_scripts_with_active_tab_injection():
         "chrome.scripting.executeScript",
         "injectContentScripts",
         "window.__otHostFeedBridgeV1",
+        "window.__otHostFeedBridgeLive",
+        "probeHostBridge",
+        "chrome.tabs.reload",
         "world: 'MAIN'",
         "HOST_BRIDGE_FILE",
         "CONTENT_UI_FILES",

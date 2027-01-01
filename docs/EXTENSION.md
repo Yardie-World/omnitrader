@@ -237,7 +237,20 @@ response that is not `feed_source: "host_page"` with
   or `{kind: "bars", symbol, tf, rows: [[ts, o, h, l, c, v], ...], via,
   source_text}`. Only updates for `store.chart.symbol` are emitted; identical
   consecutive updates are de-duplicated; watchlist/auxiliary symbols are
-  ignored.
+  ignored. Unlabelled payloads are attributed to `store.chart.symbol` or the
+  page-URL fallback symbol (`/chart/CF:XAUUSD` → `XAUUSD`), so HeatCharting
+  style unlabelled OHLCV/quote payloads stream correctly.
+- Because a host page may stream over a transport the bridge cannot parse
+  (binary frames, workers, custom formats), `content/main.js` also samples the
+  visible DOM price (~700 ms) and sends changed prices as `ot:mirrorDomTick`.
+  The background accepts those honest `via: "dom"` ticks only when no bridge
+  live event arrived in the last 3 s, marking the source connected while DOM
+  ticks flow; no fake live/bar data is invented.
+- The MAIN-world bridge is marked `__otHostFeedBridgeLive` when it supports
+  live mirror events. On popup recovery, if the tab still carries an older
+  bridge (V1 only, no live marker), the popup reloads the tab once so the
+  current bridge is installed at `document_start` and can hook page sockets
+  from the start; new tabs/content-script injection preserve a live bridge.
 - `content/mirror.js` forwards batches from the chart tab over the
   `ot-mirror-source` port. On the app tab it listens for the page's
   `window.postMessage({__otMirror: "subscribe"})`, opens the

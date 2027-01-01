@@ -137,6 +137,24 @@
 
   let injectionPromise = null;
 
+  async function probeHostBridge(tabId) {
+    try {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: () => ({
+          v1: Boolean(window.__otHostFeedBridgeV1),
+          live: Boolean(window.__otHostFeedBridgeLive),
+        }),
+      });
+      const value = res && res[0] && res[0].result;
+      if (value && typeof value === 'object') return value;
+      return { v1: false, live: false };
+    } catch (_err) {
+      return null;
+    }
+  }
+
   /**
    * Re-attach the content scripts to an already-open tab.
    *
@@ -165,21 +183,11 @@
     } catch (_err) {
       /* best-effort cleanup */
     }
-    // Keep an existing MAIN-world bridge (it survives extension reloads), and
-    // inject it only when the tab was opened before the extension was active.
-    let bridgePresent = false;
+    const bridge = await probeHostBridge(tabId);
     try {
-      const probe = await chrome.scripting.executeScript({
-        target: { tabId },
-        world: 'MAIN',
-        func: () => Boolean(window.__otHostFeedBridgeV1),
-      });
-      bridgePresent = Boolean(probe && probe[0] && probe[0].result);
-    } catch (_err) {
-      bridgePresent = false;
-    }
-    try {
-      if (!bridgePresent) {
+      // Keep a live-capable MAIN-world bridge; inject the current bridge when
+      // the tab was opened before the extension (or has an older bridge).
+      if (!bridge || !bridge.live) {
         await chrome.scripting.executeScript({
           target: { tabId },
           world: 'MAIN',
@@ -237,6 +245,46 @@
         restricted: true,
         rawError: result.rawError,
         error: 'This page does not allow extensions (browser-internal or web-store page). Open a regular http/https trading page and reload it.',
+      };
+    }
+    // An older MAIN-world bridge (pre-live-mirror) keeps its already-attached
+    // page sockets in closure and cannot be upgraded in place. A normal tab
+    // reload loads the current content scripts/bridge at document_start, which
+    // restores the panel and makes the live mirror receive the host stream.
+    const bridge = await probeHostBridge(tabId);
+    if (bridge && bridge.v1 && !bridge.live) {
+      try {
+        await chrome.tabs.reload(tabId);
+      } catch (_err) {
+        /* fall through to injection attempt */
+      }
+      let reloaded = null;
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 300));
+        const attempt = await trySend();
+        if (attempt && attempt.ok) {
+          reloaded = attempt;
+          break;
+        }
+        if (attempt && !attempt.noContentScript) {
+          reloaded = attempt;
+          break;
+        }
+      }
+      if (reloaded && reloaded.ok) {
+        if (command === 'status' && !reloaded.mounted) {
+          for (let i = 0; i < 6 && reloaded && reloaded.ok && !reloaded.mounted; i += 1) {
+            await new Promise((r) => setTimeout(r, 150));
+            reloaded = await trySend();
+          }
+        }
+        return reloaded;
+      }
+      if (reloaded) return reloaded;
+      return {
+        ok: false,
+        rawError: result.rawError,
+        error: 'Refreshed the tab to load the updated bridge, but it did not answer in time. Try again in a moment.',
       };
     }
     // The tab was open before the extension was installed/reloaded: re-attach

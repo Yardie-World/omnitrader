@@ -355,7 +355,7 @@
             if (sym) return sym;
           }
         }
-        const m = (window.location.pathname || '').match(/\/(?:chart|symbol|instrument|market)\/([A-Za-z0-9._\/-]{2,24})/i);
+        const m = (window.location.pathname || '').match(/\/(?:chart|symbol|instrument|market)\/([A-Za-z0-9._:\/%\-]{2,48})/i);
         return m ? normalizeSymbol(decodeURIComponent(m[1])) : null;
       },
       domSymbol: () => firstText([

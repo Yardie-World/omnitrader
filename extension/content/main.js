@@ -54,6 +54,8 @@
   let watchTimer = null;
   let watchSig = '';
   let refreshTimer = null;
+  let domLiveTimer = null;
+  let lastDomLiveKey = '';
 
   function sendToBackground(message) {
     return new Promise((resolve) => {
@@ -672,6 +674,42 @@
   }
 
   /* ------------------------------ page watching ----------------------------- */
+  // Live DOM price sampler: some host pages (e.g. HeatCharting) stream their
+  // chart over transports the page bridge may not see as JSON (binary frames,
+  // workers, custom formats). The displayed page price is still visible live;
+  // when it changes we forward a strictly live quote tick labelled via:"dom"
+  // for the Extension Live Mirror. The background ignores these ticks while
+  // real bridge events are flowing, so they are only a fallback.
+  function publishDomLive() {
+    try {
+      const det = OT.detect.detect();
+      const sym = (det && det.symbol) || state.manualSymbol || '';
+      if (!sym) return;
+      const price = hostPositive(det && det.pagePrice);
+      if (price === null) return;
+      const key = sym + '|' + price;
+      if (key === lastDomLiveKey) return;
+      lastDomLiveKey = key;
+      const now = Date.now();
+      const loc = typeof location !== 'undefined' ? location : { hostname: '', origin: '', pathname: '' };
+      sendToBackground({
+        type: 'ot:mirrorDomTick',
+        tick: {
+          symbol: sym,
+          price: price,
+          ts: Math.floor(now / 1000),
+          adapter: det.adapterId || 'generic',
+          adapter_label: det.siteLabel || '',
+          page_host: String(loc.hostname || '').slice(0, 80),
+          page_url: String((loc.origin || '') + (loc.pathname || '')).slice(0, 300),
+          page_title: String((typeof document !== 'undefined' && document.title) || '').slice(0, 120),
+        },
+      });
+    } catch (_err) {
+      /* mirror DOM sampling must never disturb the page */
+    }
+  }
+
   function checkPageChanges() {
     if (!state.settings.autoDetect && !state.manualSymbol) return;
     const sig = (location.href || '') + '|' + (document.title || '');
@@ -881,6 +919,8 @@
     }
     tickTimer = setInterval(tick, 1000);
     watchTimer = setInterval(checkPageChanges, 1200);
+    domLiveTimer = setInterval(publishDomLive, 700);
+    publishDomLive();
     document.addEventListener('visibilitychange', onVisibilityChange);
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
       chrome.storage.onChanged.addListener(onStorageChanged);

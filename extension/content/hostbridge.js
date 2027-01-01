@@ -21,7 +21,12 @@
 (() => {
   const W = typeof window !== 'undefined' ? window : null;
   if (!W) return;
-  if (W.__otHostFeedBridgeV1) return;
+  // `__otHostFeedBridgeLive` marks a bridge build that emits the live mirror
+  // events. Older builds only set `__otHostFeedBridgeV1`; the popup uses this
+  // marker to decide whether the tab needs a fresh page load to update the
+  // MAIN-world hooks (existing page sockets cannot be re-hooked in place).
+  if (W.__otHostFeedBridgeLive) return;
+  W.__otHostFeedBridgeLive = true;
   W.__otHostFeedBridgeV1 = true;
 
   const ALLOWED_TFS = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
@@ -437,6 +442,42 @@
   // OmniTrader's backend. Batched every ~120ms and posted to the isolated
   // relay script (content/mirror.js), which forwards them to the extension's
   // stream hub.
+  /** Best-effort instrument symbol from the page URL (e.g. /chart/CF:XAUUSD
+   * -> XAUUSD). Used only to label otherwise unlabelled host-page payloads
+   * (HeatCharting-style APIs omit the symbol because it is in the session /
+   * path). Labelled payloads and TradingView resolution keep precedence. */
+  function pageFallbackSymbol() {
+    try {
+      const loc = W.location || {};
+      const path = String(loc.pathname || '');
+      const m = path.match(/\/(?:chart|symbol|instrument|market)\/([^?#]+)/i);
+      if (m) {
+        let seg = '';
+        try {
+          seg = decodeURIComponent(m[1]).replace(/\/+$/, '');
+        } catch (_err) {
+          seg = String(m[1]).replace(/\/+$/, '');
+        }
+        if (seg.indexOf('/') !== -1) seg = seg.slice(seg.lastIndexOf('/') + 1);
+        if (seg.indexOf(':') !== -1) seg = seg.slice(seg.lastIndexOf(':') + 1);
+        seg = seg.trim();
+        if (seg && seg.length <= 24 && isSymbolLike(seg) && /[A-Za-z]/.test(seg)) return seg;
+      }
+      if (loc.search) {
+        const q = new URLSearchParams(String(loc.search));
+        const raw = pickParamSymbol(q);
+        if (raw) {
+          let seg = raw.trim();
+          if (seg.indexOf(':') !== -1) seg = seg.slice(seg.lastIndexOf(':') + 1);
+          if (seg && isSymbolLike(seg) && /[A-Za-z]/.test(seg)) return seg;
+        }
+      }
+    } catch (_err) {
+      /* ignore */
+    }
+    return '';
+  }
+
   function liveContext() {
     let host = '';
     let url = '';
@@ -632,7 +673,8 @@
     if (!rows || !rows.length) return;
     const finalTf = tf || inferTfFromRows(rows);
     if (!finalTf || ALLOWED_TFS.indexOf(finalTf) === -1) return;
-    const sym = String(symbol || '').slice(0, 48);
+    let sym = String(symbol || '').slice(0, 48);
+    if (!sym) sym = String(store.chart.symbol || '').slice(0, 48) || pageFallbackSymbol();
     if (sym && !store.chart.symbol && !isTvAliasRef(sym) && !isTvInternalSymbol(sym)) {
       store.chart.symbol = sym;
       if (finalTf) store.chart.tf = finalTf;
@@ -734,8 +776,9 @@
   /* --------------------------- generic payload walk ----------------------- */
   function ingestPayload(root, baseCtx, meta) {
     if (root === null || root === undefined || typeof root !== 'object') return;
-    const baseSym = baseCtx && typeof baseCtx.symbol === 'string' ? baseCtx.symbol.slice(0, 48) : '';
+    let baseSym = baseCtx && typeof baseCtx.symbol === 'string' ? baseCtx.symbol.slice(0, 48) : '';
     const baseTf = baseCtx && typeof baseCtx.tf === 'string' && ALLOWED_TFS.indexOf(baseCtx.tf) !== -1 ? baseCtx.tf : '';
+    if (!baseSym) baseSym = String(store.chart.symbol || '').slice(0, 48) || pageFallbackSymbol();
     if (!store.chart.symbol && baseSym && !isTvAliasRef(baseSym) && !isTvInternalSymbol(baseSym)) {
       store.chart.symbol = baseSym;
       if (baseTf) store.chart.tf = baseTf;
