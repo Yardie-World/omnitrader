@@ -18,8 +18,10 @@ def test_manifest_is_valid_mv3_with_minimal_permissions():
     manifest = json.loads((EXT / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
     assert manifest["name"] and manifest["version"]
-    # Least privilege: only storage + activeTab, no tabs/cookies/webRequest/proxy.
-    assert set(manifest["permissions"]) == {"storage", "activeTab"}
+    # Least privilege: only storage + activeTab + scripting (for on-demand
+    # re-attach of content scripts after extension reload/install), no
+    # tabs/cookies/webRequest/proxy.
+    assert set(manifest["permissions"]) == {"storage", "activeTab", "scripting"}
     # Required host permission is only the local default backend.
     assert manifest["host_permissions"] == [
         "http://127.0.0.1:8000/*",
@@ -251,6 +253,37 @@ def test_live_mirror_relay_streams_only_live_host_feed():
     assert "lib/api" not in page
     assert "host-analyze" not in page
     assert "paper_plan" not in page
+
+
+def test_popup_recovers_orphaned_content_scripts_with_active_tab_injection():
+    popup = (EXT / "popup.js").read_text(encoding="utf-8")
+    manifest = json.loads((EXT / "manifest.json").read_text(encoding="utf-8"))
+    panel = (EXT / "content" / "panel.js").read_text(encoding="utf-8")
+    assert "scripting" in manifest["permissions"]
+    # Real lastError detail is captured (no longer blindly claiming every
+    # failure means the page forbids extensions).
+    assert "lastError.message" in popup
+    assert "Receiving end does not exist" in popup
+    # Active-tab recovery: remove stale roots, inject bridge only when absent
+    # (MAIN world), then inject the isolated UI bundle in dependency order.
+    for needle in (
+        "chrome.scripting.executeScript",
+        "injectContentScripts",
+        "window.__otHostFeedBridgeV1",
+        "world: 'MAIN'",
+        "HOST_BRIDGE_FILE",
+        "CONTENT_UI_FILES",
+        "content/mirror.js",
+        "content/hostbridge.js",
+        "#omnitrader-ai-analyzer-root",
+        "isRestrictedPageUrl",
+        "Could not attach to this tab",
+    ):
+        assert needle in popup, needle
+    assert popup.index("'content/format.js'") < popup.index("'content/styles.js'") < popup.index("'content/detect.js'") < popup.index("'content/panel.js'") < popup.index("'content/main.js'") < popup.index("'content/mirror.js'")
+    # Panel mount also clears any stale orphaned panel root.
+    assert "Remove any stale panel" in panel
+    assert "querySelectorAll('#omnitrader-ai-analyzer-root')" in panel
 
 
 def test_popup_html_has_no_inline_script_or_handlers():

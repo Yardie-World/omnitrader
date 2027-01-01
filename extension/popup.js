@@ -37,6 +37,17 @@
   const TIMEFRAMES = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
   const DEFAULT_BACKEND = 'http://127.0.0.1:8000';
   const BUILTIN_ORIGINS = new Set(['http://127.0.0.1:8000', 'http://localhost:8000']);
+  // Order matters for the isolated-world UI bundle (format -> styles ->
+  // detect -> panel -> main -> mirror relay).
+  const CONTENT_UI_FILES = [
+    'content/format.js',
+    'content/styles.js',
+    'content/detect.js',
+    'content/panel.js',
+    'content/main.js',
+    'content/mirror.js',
+  ];
+  const HOST_BRIDGE_FILE = 'content/hostbridge.js';
 
   let settings = {
     backendUrl: DEFAULT_BACKEND,
@@ -117,27 +128,153 @@
     }
   }
 
-  async function sendPanelCommand(command, extra) {
+  function isRestrictedPageUrl(url) {
+    const text = String(url || '').trim();
+    if (!text) return false;
+    if (!/^https?:\/\//i.test(text)) return true;
+    return /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore|microsoftedge\.microsoft\.com\/addons)/i.test(text);
+  }
+
+  let injectionPromise = null;
+
+  /**
+   * Re-attach the content scripts to an already-open tab.
+   *
+   * Chrome orphans content scripts in existing tabs whenever the extension is
+   * reloaded/updated (or the extension was installed after the tab opened).
+   * With the activeTab grant from the toolbar click, `chrome.scripting` can
+   * inject the bridge + UI bundle into that tab without a manual page reload.
+   */
+  async function injectContentScripts(tabId) {
+    if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+      return { ok: false, error: 'scripting API unavailable; reload the extension.' };
+    }
+    // Drop any stale panel root left behind by an orphaned content script.
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => {
+          try {
+            const roots = document.querySelectorAll('#omnitrader-ai-analyzer-root');
+            for (const el of roots) el.remove();
+          } catch (_err) {
+            /* ignore cleanup errors */
+          }
+        },
+      });
+    } catch (_err) {
+      /* best-effort cleanup */
+    }
+    // Keep an existing MAIN-world bridge (it survives extension reloads), and
+    // inject it only when the tab was opened before the extension was active.
+    let bridgePresent = false;
+    try {
+      const probe = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: () => Boolean(window.__otHostFeedBridgeV1),
+      });
+      bridgePresent = Boolean(probe && probe[0] && probe[0].result);
+    } catch (_err) {
+      bridgePresent = false;
+    }
+    try {
+      if (!bridgePresent) {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          files: [HOST_BRIDGE_FILE],
+        });
+      }
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: CONTENT_UI_FILES,
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) ? err.message : 'content-script injection failed.' };
+    }
+  }
+
+  async function sendPanelCommand(command, extra, allowInject) {
     if (!activeTab || typeof activeTab.id !== 'number') {
       return { ok: false, error: 'No active tab.' };
     }
-    return new Promise((resolve) => {
-      try {
-        chrome.tabs.sendMessage(activeTab.id, { type: 'ot:panelCommand', command, ...(extra || {}) }, (response) => {
-          if (chrome.runtime.lastError) {
-            resolve({
-              ok: false,
-              noContentScript: true,
-              error: 'This page does not allow extensions (open a regular http/https trading page and reload it).',
-            });
-            return;
-          }
-          resolve(response || { ok: false, error: 'The page did not answer.' });
-        });
-      } catch (_err) {
-        resolve({ ok: false, error: 'Could not reach the page.' });
+    const tabId = activeTab.id;
+    const trySend = () =>
+      new Promise((resolve) => {
+        try {
+          chrome.tabs.sendMessage(tabId, { type: 'ot:panelCommand', command, ...(extra || {}) }, (response) => {
+            const lastError = chrome.runtime.lastError;
+            if (lastError) {
+              resolve({
+                ok: false,
+                noContentScript: true,
+                rawError: lastError.message || 'Receiving end does not exist.',
+                error: 'Content script not connected (' + (lastError.message || 'Receiving end does not exist.') + ').',
+              });
+              return;
+            }
+            resolve(response || { ok: false, error: 'The page did not answer.' });
+          });
+        } catch (err) {
+          resolve({
+            ok: false,
+            noContentScript: true,
+            rawError: String((err && err.message) || err),
+            error: 'Could not reach the page.',
+          });
+        }
+      });
+
+    let result = await trySend();
+    if (!result || !result.noContentScript || allowInject === false) {
+      return result;
+    }
+    if (isRestrictedPageUrl(activeTab.url)) {
+      return {
+        ok: false,
+        restricted: true,
+        rawError: result.rawError,
+        error: 'This page does not allow extensions (browser-internal or web-store page). Open a regular http/https trading page and reload it.',
+      };
+    }
+    // The tab was open before the extension was installed/reloaded: re-attach
+    // the content scripts with the activeTab grant instead of failing.
+    if (!injectionPromise) {
+      injectionPromise = injectContentScripts(tabId).finally(() => {
+        injectionPromise = null;
+      });
+    }
+    const injected = await injectionPromise;
+    if (!injected || !injected.ok) {
+      return {
+        ok: false,
+        rawError: result.rawError,
+        error:
+          'Could not attach to this tab (' + ((injected && injected.error) || 'injection failed') +
+          '). Reload the page (F5) and try again.',
+      };
+    }
+    // Allow the freshly injected controller to finish its async init/mount.
+    await new Promise((r) => setTimeout(r, 140));
+    result = await trySend();
+    if (result && result.ok && command === 'status' && !result.mounted) {
+      for (let i = 0; i < 4 && result && result.ok && !result.mounted; i += 1) {
+        await new Promise((r) => setTimeout(r, 120));
+        result = await trySend();
       }
-    });
+    }
+    if (result && result.noContentScript) {
+      return {
+        ok: false,
+        rawError: result.rawError,
+        error:
+          'The page content script was re-injected but did not answer (' + result.rawError +
+          '). Reload the page (F5) and try again.',
+      };
+    }
+    return result;
   }
 
   function renderAuth() {

@@ -85,13 +85,13 @@ time you save/test/sign in. Click **Allow** in the browser prompt.
 | Panel does not appear on a trading site | Reload the tab after installing; or use the popup's **Show panel** button; or enable "Show on all websites". |
 | Symbol not detected | Type it in the panel's symbol box and press Enter (e.g. `XAUUSD`, `EURUSD`, `BTC/USDT`). Click **AUTO** to return to page detection. |
 | Panel hidden | Click the extension icon → **Show panel** (the ✕ button hides it until reload). |
-| After updating/reloading the extension | Refresh the trading tab so the new content scripts (including the host bridge) load. |
+| Panel vanished / popup says “This page does not allow extensions” after reloading the extension | Chrome orphaned the content script in the already-open tab (`Receiving end does not exist`). Click the extension icon: the popup now re-attaches automatically via `activeTab` + `scripting` and restores the panel. If it still fails, reload the tab (F5). Genuinely restricted pages (`chrome://`, web stores) cannot be scripted. |
 
 ## How it works
 
-- `manifest.json` — MV3, permissions `storage` + `activeTab`, required host
-  permission only for the local backend `127.0.0.1:8000` / `localhost:8000`,
-  optional host permissions for custom backends. Three top-frame content-script
+- `manifest.json` — MV3, permissions `storage` + `activeTab` + `scripting`,
+  required host permission only for the local backend `127.0.0.1:8000` /
+  `localhost:8000`, optional host permissions for custom backends. Three top-frame content-script
   entries match `http://*/*` and `https://*/*`:
   1. `content/hostbridge.js` in the **MAIN world** at `document_start`
      (hooks the page's WebSocket/fetch/XHR before page scripts run);
@@ -139,6 +139,13 @@ time you save/test/sign in. Click **Allow** in the browser prompt.
 - `popup.html` / `popup.css` / `popup.js` — connection test, sign-in/out,
   preferences, show/hide panel on the active tab. Passwords are only typed
   here, sent once to your backend, and cleared from the field immediately.
+  If the extension was reloaded/updated while a trading tab stayed open
+  (Chrome orphans the old content script and `sendMessage` fails with
+  `Receiving end does not exist`), opening the popup automatically re-attaches
+  the bridge/UI scripts to that tab with the `activeTab` grant + `scripting`
+  API, replaces any stale panel root, and retries the command — no manual page
+  reload needed. Restricted pages (`chrome://`, web stores, `file://`) still
+  report that extensions are not allowed, using the real error detail.
 - `icons/` — generated PNG icons.
 
 ### Live Mirror tab (strictly live feed)

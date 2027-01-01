@@ -37,6 +37,14 @@
 
     mount(ui) {
       if (this.mounted) return;
+      // Remove any stale panel left by an orphaned content script (after an
+      // extension reload/update) so the fresh panel is the only one on screen.
+      try {
+        const stale = document.querySelectorAll('#omnitrader-ai-analyzer-root');
+        for (const node of stale) node.remove();
+      } catch (_err) {
+        /* ignore cleanup errors */
+      }
       const host = document.createElement('div');
       host.id = 'omnitrader-ai-analyzer-root';
       host.setAttribute('data-omnitrader-analyzer', '1');
