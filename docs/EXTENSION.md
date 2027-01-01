@@ -178,9 +178,10 @@ response that is not `feed_source: "host_page"` with
 
 | File | Role |
 | --- | --- |
-| `manifest.json` | MV3; permissions `storage` + `activeTab`; required host permission only for `http://127.0.0.1:8000/*` and `http://localhost:8000/*`; optional host permissions for custom backends; two top-frame content-script entries (MAIN-world `content/hostbridge.js` at `document_start`; isolated UI bundle at `document_idle`) on http/https |
-| `content/hostbridge.js` | MAIN-world capture bridge: non-blocking WebSocket/fetch/XHR hooks, TradingView framed protocol parser, generic JSON bar/quote walker, bounded stores, snapshot responses over `window.postMessage`. No network requests, no `chrome.*` access, no DOM writes |
-| `background.js` | Service worker: the only code that holds the bearer token (in `chrome.storage.session`, in-memory for the browser session) and the only code that calls the backend. Allowed endpoints: `POST /api/auth/login`, `GET /api/health`, `GET /api/analyzer/status`, `POST /api/analyzer/host-analyze`. Refuses non-host responses; no backend-feed fallback; no response cache |
+| `manifest.json` | MV3; permissions `storage` + `activeTab`; required host permission only for `http://127.0.0.1:8000/*` and `http://localhost:8000/*`; optional host permissions for custom backends; three top-frame content-script entries on http/https (MAIN-world `content/hostbridge.js` at `document_start`; isolated UI bundle at `document_idle`; isolated live-mirror relay `content/mirror.js` at `document_idle`) |
+| `content/hostbridge.js` | MAIN-world capture bridge: non-blocking WebSocket/fetch/XHR hooks, TradingView framed protocol parser, generic JSON bar/quote walker, bounded stores, snapshot responses over `window.postMessage`, and live `__otHostBridge: "live"` quote/bar batches for the chart symbol. No network requests, no `chrome.*` access, no DOM writes |
+| `content/mirror.js` | Isolated-world live-mirror relay: forwards host-bridge live batches from chart tabs to the background stream hub (`ot-mirror-source` port) and relays the live stream to the OmniTrader app `/mirror` tab (`ot-mirror-viewer` port). No token, no storage, no backend calls |
+| `background.js` | Service worker: the only code that holds the bearer token (in `chrome.storage.session`, in-memory for the browser session) and the only code that calls the backend. Allowed endpoints: `POST /api/auth/login`, `GET /api/health`, `GET /api/analyzer/status`, `POST /api/analyzer/host-analyze`. Refuses non-host responses; no backend-feed fallback; no response cache. Also hosts the in-memory live-mirror stream hub for source/viewer ports (`ot-mirror-source`, `ot-mirror-viewer`) |
 | `content/format.js` | Formatting + safe DOM helpers; `safeHttpUrl` allows only http/https; `host_page` source label |
 | `content/styles.js` | Shadow-DOM CSS (isolated from host page styles) |
 | `content/detect.js` | Symbol normalization (mirrors backend `normalize_symbol`) + site adapters for TradingView, HFM, Exness, MT5 WebTrader, HeatCharting, OmniTrader itself and a generic URL/title heuristic |
@@ -221,6 +222,39 @@ response that is not `feed_source: "host_page"` with
   strictly increasing, latest timestamp wins), with invalid rows removed.
 - The snapshot is capped at 1.2 MB (bar history is trimmed newest-first if
   ever needed), below the backend's 1.5 MB limit.
+
+**Live mirror streaming (strictly live feed, `/mirror` app tab)**:
+
+- The app sidebar entry **Extension Live Mirror** routes to `/mirror` (and the
+  panel footer links to it as **Live Mirror**). The page has no backend API
+  calls and renders only live streamed host-page updates — no snapshots or
+  analyzer results.
+- `content/hostbridge.js` emits `window.postMessage({__otHostBridge: "live",
+  adapter, adapter_label, page_host, page_url, chart_symbol, chart_tf, ts,
+  events}, "*")` batched every ~120 ms. Events are
+  `{kind: "quote", symbol, quote: {price?, bid, ask, open, high, low,
+  prev_close, change, change_pct, volume, ts, updated_at, via, source_text}}`
+  or `{kind: "bars", symbol, tf, rows: [[ts, o, h, l, c, v], ...], via,
+  source_text}`. Only updates for `store.chart.symbol` are emitted; identical
+  consecutive updates are de-duplicated; watchlist/auxiliary symbols are
+  ignored.
+- `content/mirror.js` forwards batches from the chart tab over the
+  `ot-mirror-source` port. On the app tab it listens for the page's
+  `window.postMessage({__otMirror: "subscribe"})`, opens the
+  `ot-mirror-viewer` port, and posts the stream back as
+  `{__otMirror: "stream", stream: {sources: [...]}}`; it reconnects and
+  reports `{__otMirror: "disconnected"}` when the worker restarts.
+- The background stream hub keeps a bounded in-memory live buffer per source
+  tab (last 120 quote ticks, last 60 live bar updates, latest bar per
+  timeframe, metadata/event counters; source TTL 15 min, max 8 sources),
+  throttles viewer broadcasts to ~180 ms, and clears a source on tab close or
+  when a fresh page port replaces it. No live data is persisted to storage.
+- The `/mirror` UI shows the live quote/BBO, a live tick price chart, live
+  quote tape, and live host-bar updates. Its badge is `LIVE STREAM` only when
+  the host tab port is connected and an update arrived within 5 s; otherwise
+  it honestly shows `IDLE · WAITING FOR HOST UPDATES` or `HOST TAB OFFLINE`;
+  without the extension it shows explicit connection steps. No backend feed
+  is ever used as fallback.
 
 ### Security properties
 

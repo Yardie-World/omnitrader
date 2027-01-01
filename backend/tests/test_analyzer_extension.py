@@ -7,6 +7,7 @@ from pathlib import Path
 
 EXT = Path(__file__).resolve().parents[2] / "extension"
 DOCS = Path(__file__).resolve().parents[2] / "docs"
+FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
 
 
 def _js_files():
@@ -39,16 +40,17 @@ def test_manifest_is_valid_mv3_with_minimal_permissions():
     desc = manifest["description"]
     assert "host chart page" in desc.lower()
     assert "never substitutes" in desc.lower()
-    # Content scripts: exactly two top-frame entries on http/https only:
-    # the MAIN-world host bridge at document_start, then the isolated UI bundle.
+    # Content scripts: three top-frame entries on http/https only: the
+    # MAIN-world host bridge at document_start, the isolated UI bundle, and the
+    # isolated live-mirror relay for the app `/mirror` tab.
     scripts = manifest["content_scripts"]
-    assert len(scripts) == 2
+    assert len(scripts) == 3
     for cs in scripts:
         assert cs["matches"] == ["http://*/*", "https://*/*"]
         assert cs["all_frames"] is False
         for rel in cs["js"]:
             assert (EXT / rel).is_file(), rel
-    bridge, ui = scripts
+    bridge, ui, mirror = scripts
     assert bridge["js"] == ["content/hostbridge.js"]
     assert bridge["run_at"] == "document_start"
     assert bridge["world"] == "MAIN"
@@ -61,6 +63,9 @@ def test_manifest_is_valid_mv3_with_minimal_permissions():
         "content/panel.js",
         "content/main.js",
     ]
+    assert mirror["js"] == ["content/mirror.js"]
+    assert mirror["run_at"] == "document_idle"
+    assert mirror.get("world", "ISOLATED") == "ISOLATED"
 
 
 def test_referenced_scripts_exist_and_js_has_no_dangerous_dom_sinks():
@@ -171,6 +176,10 @@ def test_host_bridge_and_controller_use_host_feed_only():
     assert "postMessage" in bridge
     assert "quote_add_symbols" in bridge and "create_series" in bridge
     assert "timescale_update" in bridge and "symbol_resolved" in bridge
+    # Live feed event emitter for the mirror (strictly live updates, no snapshot).
+    assert "__otHostBridge: 'live'" in bridge
+    assert "emitLiveQuote" in bridge and "emitLiveBars" in bridge
+    assert "create_study" in bridge and "tvRegisterSeries" in bridge
 
     # Panel wording: host feed source + provenance, derived/missing labels.
     assert "Host chart page feed only" in panel
@@ -181,6 +190,67 @@ def test_host_bridge_and_controller_use_host_feed_only():
     assert "tick age n/a" in panel
     assert "host_page: 'Host chart page'" in fmt
     assert "heatcharting" in detect
+
+
+def test_live_mirror_relay_streams_only_live_host_feed():
+    background = (EXT / "background.js").read_text(encoding="utf-8")
+    mirror = (EXT / "content" / "mirror.js").read_text(encoding="utf-8")
+    bridge = (EXT / "content" / "hostbridge.js").read_text(encoding="utf-8")
+    panel = (EXT / "content" / "panel.js").read_text(encoding="utf-8")
+    app = (FRONTEND / "src" / "App.tsx").read_text(encoding="utf-8")
+    routes = (FRONTEND / "src" / "routes.tsx").read_text(encoding="utf-8")
+    sidebar = (FRONTEND / "src" / "components" / "layout" / "Sidebar.tsx").read_text(encoding="utf-8")
+    page_path = FRONTEND / "src" / "pages" / "ExtensionMirrorPage.tsx"
+    assert page_path.is_file()
+    page = page_path.read_text(encoding="utf-8")
+
+    # Background hub: source ports receive live batches, viewer ports receive
+    # the live stream; client tabs are cleaned up when closed.
+    for needle in (
+        "ot-mirror-source", "ot-mirror-viewer", "chrome.runtime.onConnect",
+        "handleLiveBatch", "liveStreamPayload", "broadcastLiveStream",
+        "chrome.tabs.onRemoved", "MAX_LIVE_TICKS",
+    ):
+        assert needle in background, needle
+    assert "__otMirrorRelay: 'stream'" in background
+    assert "omnitrader.ai" not in background  # no backend feed host hardcoded
+
+    # Relay content script connects ports and forwards live batches / stream.
+    for needle in (
+        "chrome.runtime.connect", "ot-mirror-source", "ot-mirror-viewer",
+        "__otHostBridge", "'live'", "__otMirror", "'stream'", "postMessage",
+    ):
+        assert needle in mirror, needle
+    # It never touches the auth store or backend endpoints.
+    assert "ot_auth" not in mirror and "access_token" not in mirror
+    assert "Authorization" not in mirror and "chrome.storage" not in mirror
+    assert "/api/" not in mirror
+
+    # Host bridge emits live quote/bar events for the chart symbol only.
+    assert "emitLiveQuote(sym, q)" in bridge
+    assert "emitLiveBars(sym, finalTf" in bridge
+    assert "sym !== store.chart.symbol" in bridge
+    assert "W.postMessage(Object.assign({ __otHostBridge: 'live'" in bridge
+    # Panel offers a direct link to the live mirror tab.
+    assert "otOpenMirror" in panel and "/mirror" in panel
+
+    # New app tab: routed, in nav, strictly live feed UI with no backend fetch.
+    assert "ExtensionMirrorPage" in app and 'path="/mirror"' in app
+    assert "ExtensionMirrorPage" in routes and 'path="/mirror"' in routes
+    assert "to: '/mirror'" in sidebar
+    for needle in (
+        "Extension Live Mirror", "LIVE STREAM", "__otMirror", "'subscribe'",
+        "mirror-price", "mirror-ticks", "mirror-latest-bars", "mirror-live-status",
+        "OmniTrader's backend market data is", "not used on this page",
+    ):
+        assert needle in page.replace("&apos;", "'"), needle
+    # Strictly live feed: the mirror page never calls the backend or displays
+    # snapshot/analysis data.
+    assert "fetch(" not in page
+    assert "/api/" not in page
+    assert "lib/api" not in page
+    assert "host-analyze" not in page
+    assert "paper_plan" not in page
 
 
 def test_popup_html_has_no_inline_script_or_handlers():
@@ -220,8 +290,11 @@ def test_extension_is_paper_only_and_documented():
     for needle in (
         "Install", "unpacked", "Paper-only", "Troubleshooting",
         "/api/analyzer/host-analyze", "Host feed missing", "hostbridge.js",
+        "Live Mirror", "mirror.js", "/mirror", "strictly live feed",
     ):
         assert needle in readme, needle
+    for needle in ("Live mirror", "mirror.js", "/mirror", "strictly live feed"):
+        assert needle in doc, needle
     # README documents the host-feed-only behavior and never advertises the
     # backend-feed analyzer endpoint.
     assert "/api/analyzer/analyze" not in readme

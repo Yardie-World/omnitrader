@@ -125,10 +125,15 @@
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
       link.id = 'otOpenApp';
+      const mirrorLink = F.el('a', '', 'Live Mirror');
+      mirrorLink.target = '_blank';
+      mirrorLink.rel = 'noopener noreferrer';
+      mirrorLink.id = 'otOpenMirror';
+      mirrorLink.title = 'Open the OmniTrader Live Mirror tab — streams this chart page live feed from the extension';
       const footSettings = F.el('button', 'mini-btn', 'Settings');
       footSettings.type = 'button';
       footSettings.addEventListener('click', () => this.o.onOpenSettings && this.o.onOpenSettings());
-      footRow.append(updated, F.el('span', '', '·'), link, F.el('span', '', '·'), footSettings);
+      footRow.append(updated, F.el('span', '', '·'), link, F.el('span', '', '·'), mirrorLink, F.el('span', '', '·'), footSettings);
       foot.append(disc, footRow);
 
       const toast = F.el('div', 'toast');
@@ -151,6 +156,7 @@
       this.refreshBtn = refreshBtn;
       this.updated = updated;
       this.link = link;
+      this.mirrorLink = mirrorLink;
       this.toast = toast;
       this.mounted = true;
 
@@ -320,9 +326,17 @@
       if (safeUrl) {
         this.link.href = safeUrl;
         this.link.style.display = '';
+        if (this.mirrorLink) {
+          this.mirrorLink.href = safeUrl.replace(/\/+$/, '') + '/mirror';
+          this.mirrorLink.style.display = '';
+        }
       } else {
         this.link.removeAttribute('href');
         this.link.style.display = 'none';
+        if (this.mirrorLink) {
+          this.mirrorLink.removeAttribute('href');
+          this.mirrorLink.style.display = 'none';
+        }
       }
       const parts = [];
       if (data && data.generated_at) parts.push('Updated ' + F.fmtTime(data.generated_at));

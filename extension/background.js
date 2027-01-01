@@ -32,6 +32,283 @@ const MAX_ERROR_DETAIL = 180;
 // by the backend with HTTP 413, so refuse locally before sending.
 const MAX_HOST_BODY_BYTES = 1500000;
 
+// Live-mirror stream hub (strictly live host-page updates, no snapshots, no
+// backend market data). Source tabs forward host-bridge live batches over an
+// `ot-mirror-source` port; OmniTrader app `/mirror` tabs subscribe over an
+// `ot-mirror-viewer` port and receive the live stream state.
+const LIVE_TFS = ['1m', '5m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1M'];
+const MAX_LIVE_TICKS = 120;
+const MAX_LIVE_BAR_EVENTS = 60;
+const LIVE_SOURCE_TTL_MS = 15 * 60 * 1000;
+const MAX_LIVE_SOURCES = 8;
+const STREAM_BROADCAST_MIN_MS = 180;
+const liveSources = new Map(); // source tab id -> live stream state
+const sourcePorts = new Map(); // source tab id -> Port
+const viewerPorts = new Set(); // viewer Ports
+let streamBroadcastTimer = null;
+let lastStreamBroadcast = 0;
+
+function liveText(value, max) {
+  return String(value == null ? '' : value).replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function livePos(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function liveSigned(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function liveNonNeg(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function liveEpoch(value) {
+  let n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  if (n > 1e12) n = n / 1000; // milliseconds -> seconds
+  if (n < 946684800 || n > 4102444800) return null;
+  return Math.floor(n);
+}
+
+function sanitizeLiveQuote(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  let bid = livePos(raw.bid);
+  let ask = livePos(raw.ask);
+  if (bid !== null && ask !== null && ask < bid) {
+    bid = null;
+    ask = null;
+  }
+  const price = livePos(raw.price);
+  if (price === null && !(bid !== null && ask !== null)) return null;
+  const out = {
+    bid: bid,
+    ask: ask,
+    open: livePos(raw.open),
+    high: livePos(raw.high),
+    low: livePos(raw.low),
+    prev_close: livePos(raw.prev_close),
+    change: liveSigned(raw.change),
+    change_pct: liveSigned(raw.change_pct),
+    volume: liveNonNeg(raw.volume),
+    ts: liveEpoch(raw.ts),
+    updated_at: liveEpoch(raw.updated_at),
+    via: liveText(raw.via, 16).toLowerCase() || 'unknown',
+    source_text: liveText(raw.source_text, 80) || 'Host chart page live feed',
+  };
+  if (price !== null) out.price = price;
+  return out;
+}
+
+function sanitizeLiveBarRow(row) {
+  if (!Array.isArray(row) || row.length < 5) return null;
+  const ts = Number(row[0]);
+  const o = livePos(row[1]);
+  const h = livePos(row[2]);
+  const l = livePos(row[3]);
+  const c = livePos(row[4]);
+  const v = liveNonNeg(row.length > 5 ? row[5] : 0);
+  if (!Number.isFinite(ts) || ts < 946684800 || ts > 4102444800) return null;
+  if (o === null || h === null || l === null || c === null) return null;
+  if (h + 1e-9 < Math.max(o, c, l) || l - 1e-9 > Math.min(o, c, h)) return null;
+  return [Math.floor(ts), o, h, l, c, v === null ? 0 : v];
+}
+
+function handleLiveBatch(tabId, batch) {
+  if (!batch || typeof batch !== 'object' || Array.isArray(batch)) return;
+  const now = Date.now();
+  let src = liveSources.get(tabId);
+  const meta = {
+    adapter: liveText(batch.adapter, 24).toLowerCase(),
+    adapter_label: liveText(batch.adapter_label, 40),
+    page_host: liveText(batch.page_host, 80),
+    page_url: liveText(batch.page_url, 300),
+    page_title: liveText(batch.page_title, 120),
+    chart_symbol: liveText(batch.chart_symbol, 48),
+    chart_tf: liveText(batch.chart_tf, 8),
+  };
+  if (!src) {
+    src = {
+      tab_id: tabId,
+      first_at: now,
+      updated_at: now,
+      adapter: 'generic',
+      adapter_label: 'Host page',
+      page_host: '',
+      page_url: '',
+      page_title: '',
+      chart_symbol: '',
+      chart_tf: '',
+      quote: null,
+      ticks: [],
+      bars: {},
+      bar_events: [],
+      events: 0,
+    };
+    liveSources.set(tabId, src);
+  }
+  let changed = false;
+  if (meta.adapter) {
+    const adapter = meta.adapter;
+    if (adapter && adapter !== src.adapter) {
+      src.adapter = adapter;
+      changed = true;
+    }
+  }
+  if (meta.adapter_label && meta.adapter_label !== src.adapter_label) {
+    src.adapter_label = meta.adapter_label;
+    changed = true;
+  }
+  for (const key of ['page_host', 'page_url', 'page_title', 'chart_symbol', 'chart_tf']) {
+    if (meta[key] && meta[key] !== src[key]) {
+      src[key] = meta[key];
+      changed = true;
+    }
+  }
+  const events = Array.isArray(batch.events) ? batch.events.slice(0, 200) : [];
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.kind === 'quote') {
+      const sym = liveText(ev.symbol, 48);
+      if (!sym) continue;
+      if (src.chart_symbol && sym !== src.chart_symbol) continue;
+      if (!src.chart_symbol) {
+        src.chart_symbol = sym;
+        changed = true;
+      }
+      const q = sanitizeLiveQuote(ev.quote);
+      if (!q) continue;
+      const price = q.price != null ? q.price : null;
+      const received_at = now;
+      src.quote = Object.assign({}, q, { received_at: received_at });
+      src.ticks.push(Object.assign({}, q, { symbol: sym, received_at: received_at }));
+      if (src.ticks.length > MAX_LIVE_TICKS) src.ticks.splice(0, src.ticks.length - MAX_LIVE_TICKS);
+      src.events += 1;
+      changed = true;
+    } else if (ev.kind === 'bars') {
+      const sym = liveText(ev.symbol, 48);
+      const tf = liveText(ev.tf, 8);
+      if (!sym || LIVE_TFS.indexOf(tf) === -1) continue;
+      if (src.chart_symbol && sym !== src.chart_symbol) continue;
+      if (!src.chart_symbol) {
+        src.chart_symbol = sym;
+        changed = true;
+      }
+      const rows = Array.isArray(ev.rows) ? ev.rows.slice(-5) : [];
+      const clean = [];
+      for (let j = 0; j < rows.length; j++) {
+        const row = sanitizeLiveBarRow(rows[j]);
+        if (row) clean.push(row);
+      }
+      if (!clean.length) continue;
+      const via = liveText(ev.via, 16).toLowerCase() || 'unknown';
+      const sourceText = liveText(ev.source_text, 80) || 'Host chart page live feed';
+      let latest = null;
+      for (let j = 0; j < clean.length; j++) {
+        const row = clean[j];
+        latest = {
+          ts: row[0],
+          open: row[1],
+          high: row[2],
+          low: row[3],
+          close: row[4],
+          volume: row[5],
+          tf: tf,
+          received_at: now,
+          via: via,
+          source_text: sourceText,
+        };
+      }
+      if (latest) {
+        src.bars[tf] = latest;
+        src.bar_events.push(latest);
+        if (src.bar_events.length > MAX_LIVE_BAR_EVENTS) {
+          src.bar_events.splice(0, src.bar_events.length - MAX_LIVE_BAR_EVENTS);
+        }
+        src.events += clean.length;
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return;
+  src.updated_at = now;
+  // Trim/de-dupe the source map (latest source first, stale entries dropped).
+  const cutoff = now - LIVE_SOURCE_TTL_MS;
+  for (const [id, s] of liveSources) {
+    if (s !== src && s.updated_at < cutoff) liveSources.delete(id);
+  }
+  if (liveSources.size > MAX_LIVE_SOURCES) {
+    const ordered = Array.from(liveSources.values()).sort((a, b) => b.updated_at - a.updated_at);
+    for (let i = MAX_LIVE_SOURCES; i < ordered.length; i++) liveSources.delete(ordered[i].tab_id);
+  }
+  broadcastLiveStream(false);
+}
+
+function serializeLiveSource(src) {
+  return {
+    tab_id: src.tab_id,
+    first_at: src.first_at,
+    updated_at: src.updated_at,
+    connected: sourcePorts.has(src.tab_id),
+    adapter: src.adapter,
+    adapter_label: src.adapter_label,
+    page_host: src.page_host,
+    page_url: src.page_url,
+    page_title: src.page_title,
+    chart_symbol: src.chart_symbol,
+    chart_tf: src.chart_tf,
+    quote: src.quote,
+    ticks: src.ticks,
+    bars: src.bars,
+    bar_events: src.bar_events,
+    events: src.events,
+  };
+}
+
+function liveStreamPayload() {
+  const now = Date.now();
+  const cutoff = now - LIVE_SOURCE_TTL_MS;
+  const sources = Array.from(liveSources.values())
+    .filter((s) => s.updated_at >= cutoff)
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .slice(0, MAX_LIVE_SOURCES)
+    .map(serializeLiveSource);
+  return { __otMirrorRelay: 'stream', ts: now, connected: true, sources };
+}
+
+function broadcastLiveStream(force) {
+  const now = Date.now();
+  const wait = STREAM_BROADCAST_MIN_MS - (now - lastStreamBroadcast);
+  if (!force && wait > 0) {
+    if (!streamBroadcastTimer) {
+      streamBroadcastTimer = setTimeout(() => {
+        streamBroadcastTimer = null;
+        broadcastLiveStream(true);
+      }, wait);
+    }
+    return;
+  }
+  if (streamBroadcastTimer) {
+    clearTimeout(streamBroadcastTimer);
+    streamBroadcastTimer = null;
+  }
+  lastStreamBroadcast = now;
+  if (!viewerPorts.size) return;
+  const payload = liveStreamPayload();
+  for (const port of viewerPorts) {
+    try {
+      port.postMessage(payload);
+    } catch (_err) {
+      /* port will disconnect itself */
+    }
+  }
+}
+
 function normalizeBackendUrl(raw) {
   let text = String(raw == null ? '' : raw).trim();
   if (!text) throw new Error('Backend URL is required.');
@@ -415,6 +692,71 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   })().then(sendResponse);
   return true;
+});
+
+// Live-mirror ports: chart tabs stream host-page live batches in; OmniTrader
+// app `/mirror` tabs receive the live stream state out. No snapshot/analysis
+// data and no backend market feed travel over these ports.
+chrome.runtime.onConnect.addListener((port) => {
+  if (!port || !port.sender || port.sender.id !== chrome.runtime.id) return;
+  if (port.name === 'ot-mirror-source') {
+    const tab = port.sender.tab;
+    const tabId = tab && typeof tab.id === 'number' ? tab.id : null;
+    if (tabId === null) return;
+    const previous = sourcePorts.get(tabId);
+    if (previous && previous !== port) {
+      try {
+        previous.disconnect();
+      } catch (_err) {
+        /* ignore */
+      }
+    }
+    // A fresh source port means the page (re)loaded or the worker restarted:
+    // start its live buffer clean so old-page data never mixes with new data.
+    liveSources.delete(tabId);
+    sourcePorts.set(tabId, port);
+    port.onMessage.addListener((message) => {
+      if (!message || message.type !== 'live' || !message.batch) return;
+      try {
+        handleLiveBatch(tabId, message.batch);
+      } catch (_err) {
+        /* never break the port on malformed host data */
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      if (sourcePorts.get(tabId) === port) sourcePorts.delete(tabId);
+      broadcastLiveStream(true);
+    });
+    broadcastLiveStream(true);
+    return;
+  }
+  if (port.name === 'ot-mirror-viewer') {
+    viewerPorts.add(port);
+    try {
+      port.postMessage(liveStreamPayload());
+    } catch (_err) {
+      /* ignore */
+    }
+    port.onMessage.addListener((message) => {
+      if (message && (message.type === 'hello' || message.type === 'ping')) {
+        try {
+          port.postMessage(liveStreamPayload());
+        } catch (_err) {
+          /* ignore */
+        }
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      viewerPorts.delete(port);
+    });
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  let changed = false;
+  if (liveSources.delete(tabId)) changed = true;
+  if (sourcePorts.delete(tabId)) changed = true;
+  if (changed) broadcastLiveStream(true);
 });
 
 chrome.runtime.onInstalled.addListener(() => {

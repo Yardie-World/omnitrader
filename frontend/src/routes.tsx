@@ -1,6 +1,7 @@
 import { Routes, Route } from 'react-router-dom';
 import DashboardPage from './pages/DashboardPage';
 import ChartPage from './pages/ChartPage';
+import ExtensionMirrorPage from './pages/ExtensionMirrorPage';
 import MarketsPage from './pages/MarketsPage';
 import AgentsPage from './pages/AgentsPage';
 import CommunityPage from './pages/CommunityPage';
@@ -22,6 +23,7 @@ export const AppRoutes = () => {
       <Route path="/register" element={<Register />} />
       <Route path="/" element={<DashboardPage />} />
       <Route path="/chart" element={<ChartPage />} />
+      <Route path="/mirror" element={<ExtensionMirrorPage />} />
       <Route path="/markets" element={<MarketsPage />} />
       <Route path="/markets/:assetClass" element={<MarketsPage />} />
       <Route path="/agents" element={<AgentsPage />} />

@@ -1,10 +1,11 @@
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, Orbit, ChartCandlestick, TrendingUp, Activity, Globe2, Wallet, Bot, BrainCircuit, History, Settings } from 'lucide-react';
+import { LayoutDashboard, Orbit, ChartCandlestick, Video, TrendingUp, Activity, Globe2, Wallet, Bot, BrainCircuit, History, Settings } from 'lucide-react';
 
 const items = [
   { to: '/', icon: LayoutDashboard, label: 'Home' },
   { to: '/desk', icon: Orbit, label: 'Desk' },
   { to: '/chart', icon: ChartCandlestick, label: 'Chart' },
+  { to: '/mirror', icon: Video, label: 'Mirror' },
   { to: '/markets', icon: TrendingUp, label: 'Markets' },
   { to: '/signals', icon: Activity, label: 'Signals' },
   { to: '/world-news', icon: Globe2, label: 'News' },

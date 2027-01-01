@@ -9,6 +9,7 @@ import Layout from './components/layout/Layout';
 import DashboardPage from './pages/DashboardPage';
 import DeskPage from './pages/DeskPage';
 import ChartPage from './pages/ChartPage';
+import ExtensionMirrorPage from './pages/ExtensionMirrorPage';
 import MarketsPage from './pages/MarketsPage';
 import AgentsPage from './pages/AgentsPage';
 import CommunityPage from './pages/CommunityPage';
@@ -90,6 +91,7 @@ function App() {
                     <Route path="/" element={<DashboardPage />} />
                     <Route path="/desk" element={<DeskPage />} />
                     <Route path="/chart" element={<ChartPage />} />
+                    <Route path="/mirror" element={<ExtensionMirrorPage />} />
                     <Route path="/markets" element={<MarketsPage />} />
                     <Route path="/markets/:assetClass" element={<MarketsPage />} />
                     <Route path="/agents" element={<AgentsPage />} />

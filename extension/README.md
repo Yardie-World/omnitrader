@@ -91,12 +91,16 @@ time you save/test/sign in. Click **Allow** in the browser prompt.
 
 - `manifest.json` — MV3, permissions `storage` + `activeTab`, required host
   permission only for the local backend `127.0.0.1:8000` / `localhost:8000`,
-  optional host permissions for custom backends. Two top-frame content-script
+  optional host permissions for custom backends. Three top-frame content-script
   entries match `http://*/*` and `https://*/*`:
   1. `content/hostbridge.js` in the **MAIN world** at `document_start`
      (hooks the page's WebSocket/fetch/XHR before page scripts run);
   2. the isolated-world UI bundle (`format.js`, `styles.js`, `detect.js`,
-     `panel.js`, `main.js`) at `document_idle`.
+     `panel.js`, `main.js`) at `document_idle`;
+  3. `content/mirror.js` in the **isolated world** at `document_idle`
+     (live-mirror relay: forwards host live batches to the background stream
+     hub on chart tabs and relays the hub's live stream to the OmniTrader app
+     `/mirror` tab).
   The panel only mounts automatically on known trading sites or pages with an
   explicit URL symbol.
 - `content/hostbridge.js` — MAIN-world page-feed capture. Wraps `WebSocket`,
@@ -136,6 +140,31 @@ time you save/test/sign in. Click **Allow** in the browser prompt.
   preferences, show/hide panel on the active tab. Passwords are only typed
   here, sent once to your backend, and cleared from the field immediately.
 - `icons/` — generated PNG icons.
+
+### Live Mirror tab (strictly live feed)
+
+Open **Extension Live Mirror** in the OmniTrader app sidebar (or click
+**Live Mirror** in the floating panel footer). That tab connects to the
+extension and shows a live, continuously updating feed of what the extension
+is currently seeing on the host chart page:
+
+- `content/hostbridge.js` emits live events for the chart symbol as host-page
+  updates arrive (WebSocket quotes/bars, fetch/XHR updates):
+  `{__otHostBridge: "live", adapter, page_host, page_url, chart_symbol,
+  chart_tf, events: [{kind: "quote", ...} | {kind: "bars", ...}]}`. Watchlist
+  and other non-chart symbols are excluded.
+- `content/mirror.js` forwards those batches from the chart tab to the
+  background stream hub (`ot-mirror-source` port) and relays the hub's live
+  stream to the app tab (`ot-mirror-viewer` port).
+- The `/mirror` tab renders only the live stream: current live quote/BBO,
+  live tick chart, live quote tape, and latest live host-bar updates, with a
+  recording-style timer and an honest `LIVE STREAM` / `IDLE` / `HOST TAB
+  OFFLINE` status based on update age and source-tab connection.
+- It is **strictly live feed, not snapshots**: the page makes no backend API
+  calls, displays no saved/historical snapshots or analyzer results, and never
+  falls back to OmniTrader's own market data. When no host page is streaming,
+  it says so plainly. Only a short in-memory buffer of recent live updates is
+  kept by the extension so the stream can keep flowing while the tab is open.
 
 ### Backend endpoint
 

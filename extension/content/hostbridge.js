@@ -409,6 +409,7 @@
   const tvAliases = new Map(); // TV chart session id -> { symbol alias -> resolved symbol }
   const tvSeries = new Map(); // TV "csId|seriesId" -> { alias, symbol, tf }
   const tvMainSeries = new Map(); // TV chart session id -> main seriesId
+  const liveState = { queue: [], timer: null, lastQuote: '', lastBar: Object.create(null) };
   let socketSeq = 0;
 
   function noteSymbol(symbol) {
@@ -427,6 +428,103 @@
 
   function capMap(map, max) {
     while (map.size > max) map.delete(map.keys().next().value);
+  }
+
+  /* ---------------------------- live stream ------------------------------- */
+  // Live feed events for the OmniTrader extension mirror. These are emitted
+  // from the host page's own streaming traffic as it arrives (websocket
+  // quotes/bars, fetch/XHR updates) — never from historical snapshots or from
+  // OmniTrader's backend. Batched every ~120ms and posted to the isolated
+  // relay script (content/mirror.js), which forwards them to the extension's
+  // stream hub.
+  function liveContext() {
+    let host = '';
+    let url = '';
+    try {
+      host = String((W.location && W.location.hostname) || '');
+      url = String((W.location && W.location.origin) || '') + String((W.location && W.location.pathname) || '');
+    } catch (_err) {
+      host = '';
+      url = '';
+    }
+    return {
+      adapter: adapter.id,
+      adapter_label: adapter.label,
+      page_host: host,
+      page_url: url,
+      chart_symbol: store.chart.symbol || '',
+      chart_tf: store.chart.tf || '',
+      ts: Date.now(),
+    };
+  }
+
+  function flushLive() {
+    liveState.timer = null;
+    if (!liveState.queue.length) return;
+    const events = liveState.queue.splice(0, liveState.queue.length);
+    try {
+      if (W && typeof W.postMessage === 'function') {
+        W.postMessage(Object.assign({ __otHostBridge: 'live', events: events }, liveContext()), '*');
+      }
+    } catch (_err) {
+      /* mirroring must never disturb the host page */
+    }
+  }
+
+  function enqueueLive(event) {
+    if (!event) return;
+    if (liveState.queue.length >= 240) liveState.queue.shift();
+    liveState.queue.push(event);
+    if (!liveState.timer) {
+      try {
+        liveState.timer = setTimeout(flushLive, 120);
+      } catch (_err) {
+        liveState.timer = null;
+        flushLive();
+      }
+    }
+  }
+
+  function emitLiveQuote(sym, q) {
+    if (!sym || !q || sym !== store.chart.symbol) return;
+    const f = q.fields || {};
+    const out = {};
+    const keys = ['price', 'bid', 'ask', 'open', 'high', 'low', 'prev_close', 'change', 'change_pct', 'volume', 'ts', 'updated_at'];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (f[k] !== undefined && f[k] !== null) out[k] = f[k];
+    }
+    out.via = q.via || 'unknown';
+    out.source_text = q.sourceText || '';
+    const dedupe = sym + '|' + out.price + '|' + out.bid + '|' + out.ask + '|' + out.ts + '|' + out.updated_at + '|' + out.change + '|' + out.change_pct;
+    if (dedupe === liveState.lastQuote) return;
+    liveState.lastQuote = dedupe;
+    enqueueLive({ kind: 'quote', symbol: sym, quote: out });
+  }
+
+  function emitLiveBars(sym, tf, rows, meta) {
+    if (!sym || !tf || sym !== store.chart.symbol || !rows || !rows.length) return;
+    const last = rows[rows.length - 1];
+    const barKey = sym + '|' + tf;
+    const dedupe = last[0] + '|' + last[1] + '|' + last[2] + '|' + last[3] + '|' + last[4] + '|' + last[5];
+    if (liveState.lastBar[barKey] === dedupe) return;
+    liveState.lastBar[barKey] = dedupe;
+    const keep = rows.length > 3 ? rows.slice(-3) : rows;
+    const outRows = [];
+    for (let i = 0; i < keep.length; i++) {
+      const r = keep[i];
+      if (!r || r.length < 5) continue;
+      outRows.push([r[0], r[1], r[2], r[3], r[4], r.length > 5 ? r[5] : 0]);
+    }
+    if (!outRows.length) return;
+    enqueueLive({
+      kind: 'bars',
+      symbol: sym,
+      tf: tf,
+      rows: outRows,
+      via: (meta && meta.via) || 'unknown',
+      source_text: (meta && meta.sourceText) || '',
+    });
   }
 
   /* TradingView symbol references: create_series/modify_series point at an
@@ -463,6 +561,10 @@
     // panels on the page never overwrite what the chart is showing.
     store.chart.symbol = ctx.symbol;
     if (ctx.tf) store.chart.tf = ctx.tf;
+    // Announce the chart symbol's already-captured live quote once it is
+    // known (qsd frames can arrive before resolve_symbol is processed).
+    const existing = store.quotes.get(ctx.symbol);
+    if (existing) emitLiveQuote(ctx.symbol, existing);
   }
 
   function tvApplyAlias(csId, alias, symbol) {
@@ -531,6 +633,10 @@
     const finalTf = tf || inferTfFromRows(rows);
     if (!finalTf || ALLOWED_TFS.indexOf(finalTf) === -1) return;
     const sym = String(symbol || '').slice(0, 48);
+    if (sym && !store.chart.symbol && !isTvAliasRef(sym) && !isTvInternalSymbol(sym)) {
+      store.chart.symbol = sym;
+      if (finalTf) store.chart.tf = finalTf;
+    }
     const sourceKey = meta.sourceKey || 'unknown';
     const key = sym + '|' + finalTf + '|' + sourceKey;
     let entry = store.series.get(key);
@@ -552,11 +658,14 @@
     const maxTs = now + MAX_FUTURE_SKEW;
     const start = Math.max(0, rows.length - 6000);
     let added = 0;
+    const accepted = [];
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       if (!row || row[0] > maxTs || row[0] < MIN_TS) continue;
       entry.rows.set(row[0], row);
       added += 1;
+      accepted.push(row);
+      if (accepted.length > 5) accepted.shift();
     }
     if (!added) return;
     entry.via = meta.via || entry.via;
@@ -566,6 +675,7 @@
     if (sym) noteSymbol(sym);
     trimRowsMap(entry.rows);
     capSeriesStore();
+    emitLiveBars(sym, finalTf, accepted, { via: entry.via, sourceText: entry.sourceText });
   }
 
   function evictQuote() {
@@ -618,6 +728,7 @@
     }
     q.updatedAt = now;
     if (sym) noteSymbol(sym);
+    emitLiveQuote(sym, q);
   }
 
   /* --------------------------- generic payload walk ----------------------- */
@@ -625,6 +736,10 @@
     if (root === null || root === undefined || typeof root !== 'object') return;
     const baseSym = baseCtx && typeof baseCtx.symbol === 'string' ? baseCtx.symbol.slice(0, 48) : '';
     const baseTf = baseCtx && typeof baseCtx.tf === 'string' && ALLOWED_TFS.indexOf(baseCtx.tf) !== -1 ? baseCtx.tf : '';
+    if (!store.chart.symbol && baseSym && !isTvAliasRef(baseSym) && !isTvInternalSymbol(baseSym)) {
+      store.chart.symbol = baseSym;
+      if (baseTf) store.chart.tf = baseTf;
+    }
     const barItems = [];
     const quoteItems = [];
     let budget = MAX_NODES;
