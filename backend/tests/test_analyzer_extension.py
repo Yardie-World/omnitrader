@@ -196,9 +196,12 @@ def test_host_bridge_and_controller_use_host_feed_only():
     main = (EXT / "content" / "main.js").read_text(encoding="utf-8")
     assert "publishDomLive" in main and "type: 'ot:mirrorDomTick'" in main
     assert "domLiveTimer = setInterval(publishDomLive" in main
+    assert "pagePriceFromTitle" in main and "titlePrice" in main
+    assert "ot:mirrorSampleNow" in main
     bg = (EXT / "background.js").read_text(encoding="utf-8")
     assert "handleMirrorDomTick" in bg and "case 'ot:mirrorDomTick':" in bg
     assert "liveNormSymbol" in bg and "hasDomSource" in bg
+    assert "nudgeMirrorDomSampling" in bg and "ot:mirrorSampleNow" in bg
     # HeatCharting /chart/CF:XAUUSD path detection + recovery auto-reload.
     popup = (EXT / "popup.js").read_text(encoding="utf-8")
     assert "probeHostBridge" in popup and "chrome.tabs.reload" in popup

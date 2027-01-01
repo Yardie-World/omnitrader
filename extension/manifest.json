@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "OmniTrader Floating AI Analyzer",
   "short_name": "OT AI Analyzer",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Paper-only floating multi-timeframe analyzer. Overlays TradingView, HFM, Exness, MT5 WebTrader, HeatCharting and other chart sites and analyzes the host chart page's own captured quote and bars. Never substitutes a backend market feed.",
   "minimum_chrome_version": "114",
   "permissions": ["storage", "activeTab", "scripting"],

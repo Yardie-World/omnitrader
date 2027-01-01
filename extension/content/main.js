@@ -56,6 +56,8 @@
   let refreshTimer = null;
   let domLiveTimer = null;
   let lastDomLiveKey = '';
+  let lastDomTitlePrice = null;
+  let lastDomElementPrice = null;
 
   function sendToBackground(message) {
     return new Promise((resolve) => {
@@ -685,7 +687,25 @@
       const det = OT.detect.detect();
       const sym = (det && det.symbol) || state.manualSymbol || '';
       if (!sym) return;
-      const price = hostPositive(det && det.pagePrice);
+      // Prefer whichever visible price source actually changed: the tab title
+      // often carries the live last price (e.g. "XAUUSD 3577.028 — HeatCharting")
+      // even when a page-specific DOM selector matches a static element, and
+      // vice versa on sites where the DOM updates but the title does not.
+      const titlePrice =
+        OT.detect && typeof OT.detect.pagePriceFromTitle === 'function'
+          ? hostPositive(OT.detect.pagePriceFromTitle())
+          : null;
+      const elementPrice = hostPositive(det && det.pagePrice);
+      let price = null;
+      if (titlePrice !== null && titlePrice !== lastDomTitlePrice) {
+        price = titlePrice;
+      } else if (elementPrice !== null && elementPrice !== lastDomElementPrice) {
+        price = elementPrice;
+      } else if (lastDomLiveKey === '') {
+        price = titlePrice !== null ? titlePrice : elementPrice;
+      }
+      if (titlePrice !== null) lastDomTitlePrice = titlePrice;
+      if (elementPrice !== null) lastDomElementPrice = elementPrice;
       if (price === null) return;
       const key = sym + '|' + price;
       if (key === lastDomLiveKey) return;
@@ -881,8 +901,24 @@
 
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (!message || typeof message !== 'object' || message.type !== 'ot:panelCommand') return false;
+      if (!message || typeof message !== 'object') return false;
       if (sender && sender.id !== chrome.runtime.id) return false;
+      if (message.type === 'ot:mirrorSampleNow') {
+        // Viewer-driven DOM sample: runs promptly even when this chart tab is
+        // hidden/background-throttled.
+        try {
+          publishDomLive();
+        } catch (_err) {
+          /* ignore */
+        }
+        try {
+          sendResponse({ ok: true });
+        } catch (_err) {
+          /* ignore */
+        }
+        return false;
+      }
+      if (message.type !== 'ot:panelCommand') return false;
       try {
         handlePanelCommand(message, sendResponse);
       } catch (_err) {

@@ -525,5 +525,5 @@
     }
   }
 
-  OT.detect = { normalizeSymbol, symbolFromText, detect, isTradingSite };
+  OT.detect = { normalizeSymbol, symbolFromText, detect, isTradingSite, pagePriceFromTitle };
 })();

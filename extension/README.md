@@ -165,10 +165,12 @@ is currently seeing on the host chart page:
   normalizes that exchange-prefixed URL correctly.
 - If the host page streams over a transport the bridge cannot read (binary
   frames, worker sockets, custom formats), the controller's live DOM price
-  sampler forwards visible price changes as honest `via: "dom"` ticks
-  (`DOM displayed text`) so the mirror still shows the page's live price/tape;
-  the background drops those fallback ticks whenever real bridge events are
-  flowing.
+  sampler watches both the tab title price (e.g. `XAUUSD 3577.028 — HeatCharting`)
+  and the visible DOM price, forwarding whichever changes as honest `via: "dom"`
+  ticks (`DOM displayed text`) so the mirror shows the page's live price/tape.
+  While a mirror tab is subscribing, the background nudges source tabs to
+  sample immediately (so hidden/background-throttled chart tabs keep updating);
+  the background ignores DOM ticks whenever real bridge quote events flow.
 - `content/mirror.js` forwards those batches from the chart tab to the
   background stream hub (`ot-mirror-source` port) and relays the hub's live
   stream to the app tab (`ot-mirror-viewer` port).

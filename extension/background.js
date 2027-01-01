@@ -129,11 +129,20 @@ function handleLiveBatch(tabId, batch, fromDom) {
   if (!batch || typeof batch !== 'object' || Array.isArray(batch)) return;
   const now = Date.now();
   let src = liveSources.get(tabId);
-  // When the host bridge is streaming real traffic, the DOM price fallback is
-  // silent (avoids duplicate/noisier ticks). When the bridge is quiet (e.g.
-  // an unsupported stream or no bridge hooks on the stream), DOM ticks keep
-  // the mirror alive honestly labelled via "dom".
-  if (fromDom && src && src.lastBridgeAt && now - src.lastBridgeAt < 3000) return;
+  // When the host bridge is streaming real traffic (including a live quote),
+  // the DOM price fallback is silent (avoids duplicate/noisier ticks). When
+  // the bridge is quiet or only supplies bars/history, DOM ticks supply the
+  // live quote honestly labelled via "dom".
+  if (
+    fromDom &&
+    src &&
+    src.lastBridgeAt &&
+    now - src.lastBridgeAt < 3000 &&
+    src.quote &&
+    src.quote.via !== 'dom'
+  ) {
+    return;
+  }
   const meta = {
     adapter: liveText(batch.adapter, 24).toLowerCase(),
     adapter_label: liveText(batch.adapter_label, 40),
@@ -310,6 +319,22 @@ function liveStreamPayload() {
     .slice(0, MAX_LIVE_SOURCES)
     .map(serializeLiveSource);
   return { __otMirrorRelay: 'stream', ts: now, connected: true, sources };
+}
+
+let lastDomNudge = 0;
+function nudgeMirrorDomSampling() {
+  const now = Date.now();
+  if (now - lastDomNudge < 600) return;
+  lastDomNudge = now;
+  for (const tabId of liveSources.keys()) {
+    try {
+      chrome.tabs.sendMessage(tabId, { type: 'ot:mirrorSampleNow' }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (_err) {
+      /* tab closed / no content script */
+    }
+  }
 }
 
 function broadcastLiveStream(force) {
@@ -784,9 +809,9 @@ chrome.runtime.onConnect.addListener((port) => {
         /* ignore */
       }
     }
-    // A fresh source port means the page (re)loaded or the worker restarted:
-    // start its live buffer clean so old-page data never mixes with new data.
-    liveSources.delete(tabId);
+    // Do not wipe an existing DOM-tick source here: a bridge source port often
+    // connects shortly after the controller's first DOM tick on the same page.
+    // Navigation/reload clears the source via tabs.onUpdated instead.
     sourcePorts.set(tabId, port);
     port.onMessage.addListener((message) => {
       if (!message || message.type !== 'live' || !message.batch) return;
@@ -817,6 +842,10 @@ chrome.runtime.onConnect.addListener((port) => {
         } catch (_err) {
           /* ignore */
         }
+        // While a mirror viewer is watching, drive the DOM sampler in source
+        // tabs explicitly so hidden/background-throttled chart tabs keep
+        // producing live changes promptly.
+        nudgeMirrorDomSampling();
       }
     });
     port.onDisconnect.addListener(() => {
